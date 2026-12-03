@@ -7,6 +7,7 @@ import { puedeEscribirClave, puedeEscribirRegistro } from './permisos';
 import { aplanar, baseDe, cambiosDesde, fusionarRemotos, huella, rearmar, reemplazarConRemotos, type CambioLocal, type RegistroRemoto } from './registros';
 import { clavesConBaseCompleta, resolverConflicto } from './conflictos';
 import { consumirAutorizacion, esBorradoMasivo } from './borradoMasivo';
+import { registrarLlegadasACocina } from './demoraCocina';
 
 export { autorizarBorradoMasivo, esBorradoMasivo } from './borradoMasivo';
 
@@ -228,9 +229,19 @@ const refrescarClave = async (localId: string, clave: string) => {
   registrarVistos(clave, filas, base);
 };
 
+const clavePedidos = 'restaurant-demo-pedidos';
+
 export const aplicarRegistrosRemotos = (clave: string, filas: (RegistroRemoto & { updated_at?: string })[]) => {
   if (!documentoPorClave(clave) || !filas.length) return;
   const local = parseLocal(clave);
+  if (clave === clavePedidos) {
+    // Para medir cuánto tarda en llegar un envío a cocina (ver demoraCocina.ts).
+    const previos = new Map<string, unknown>();
+    if (Array.isArray(local)) local.forEach(item => { if (item && typeof item === 'object' && 'id' in item) previos.set(String((item as { id: unknown }).id), item); });
+    registrarLlegadasACocina(filas
+      .filter(fila => !fila.eliminado && fila.payload)
+      .map(fila => ({ payload: fila.payload, local: previos.get(String((fila.payload as { id?: unknown }).id)) })));
+  }
   const resultado = fusionarRemotos(local, loadBases()[clave] || {}, filas);
   if (resultado) {
     if (resultado.valor !== local) guardarLocal(clave, resultado.valor);
@@ -368,9 +379,9 @@ export const vaciarColaSync = () => enSerie(async () => {
   let aviso = '';
   try {
     const localId = await resolverLocalId();
-    const pendientes = [...cola].sort(
-      (a, b) => documentosSync.findIndex(d => d.clave === a) - documentosSync.findIndex(d => d.clave === b),
-    );
+    // Las comandas primero: un envío a cocina no espera a que se suban mesas, stock o caja.
+    const orden = (clave: string) => (clave === clavePedidos ? -1 : documentosSync.findIndex(d => d.clave === clave));
+    const pendientes = [...cola].sort((a, b) => orden(a) - orden(b));
 
     const choques: string[] = [];
     for (const clave of pendientes) {
@@ -508,13 +519,15 @@ const leerPorIds = async (localId: string, clave: string, ids: string[]) => {
  * cualquier motivo (pantalla apagada, conexión cortada, una versión vieja), aunque ya se le haya
  * pasado la hora. Lo que este equipo tiene sin subir no se pisa: se sube y se combina como siempre.
  */
-export const verificarConServidor = () => enSerie(async () => {
+export const verificarConServidor = async () => {
   if (!supabase || !navigator.onLine) return 0;
+  let arreglados = 0;
   try {
     const localId = await resolverLocalId();
+    // Leer el índice es solo una consulta (no toca nada de este equipo): se hace fuera de la fila, así
+    // un envío a cocina no espera los segundos que tarda bajar los ids y horas de miles de registros.
     const indice = await leerIndice(localId);
     const vistos = loadVistos();
-    const cola = loadColaSync();
     const faltan = new Map<string, string[]>();
     indice.forEach(fila => {
       if (!documentoPorClave(fila.clave)) return;
@@ -523,29 +536,32 @@ export const verificarConServidor = () => enSerie(async () => {
       faltan.get(fila.clave)!.push(fila.registro_id);
     });
 
-    let arreglados = 0;
-    for (const [clave, ids] of faltan) {
-      const filas = await leerPorIds(localId, clave, ids);
-      const antes = JSON.stringify(parseLocal(clave));
-      if (!puedeEscribirClave(sesion.rol, clave) && cambiosDesde(parseLocal(clave), loadBases()[clave] || {}).length) {
-        // Datos que este rol solo puede leer y que quedaron distintos: manda el servidor.
-        await refrescarClave(localId, clave);
-      } else {
-        aplicarRegistrosRemotos(clave, filas);
-        if (!cola.includes(clave) && cambiosDesde(parseLocal(clave), loadBases()[clave] || {}).length) encolarClave(clave);
-      }
-      if (JSON.stringify(parseLocal(clave)) !== antes) arreglados += 1;
+    // De a una clave por turno en la fila (comandas primero): entre una y otra puede pasar una subida.
+    const claves = [...faltan.keys()].sort((a, b) => (a === clavePedidos ? -1 : b === clavePedidos ? 1 : 0));
+    for (const clave of claves) {
+      const ids = faltan.get(clave)!;
+      const cambio = await enSerie(async () => {
+        const filas = await leerPorIds(localId, clave, ids);
+        const antes = leerTexto(clave);
+        if (!puedeEscribirClave(sesion.rol, clave) && cambiosDesde(parseLocal(clave), loadBases()[clave] || {}).length) {
+          // Datos que este rol solo puede leer y que quedaron distintos: manda el servidor.
+          await refrescarClave(localId, clave);
+        } else {
+          aplicarRegistrosRemotos(clave, filas);
+          if (!loadColaSync().includes(clave) && cambiosDesde(parseLocal(clave), loadBases()[clave] || {}).length) encolarClave(clave);
+        }
+        return leerTexto(clave) !== antes;
+      });
+      if (cambio) arreglados += 1;
     }
     setEstadoSync({ ultimaRevision: new Date().toISOString(), errorBajar: '' });
-    return arreglados;
   } catch (error) {
     setEstadoSync({ errorBajar: error instanceof Error ? error.message : 'No se pudo verificar con el servidor.' });
-    return 0;
+    arreglados = 0;
   }
-}).then(async arreglados => {
   await vaciarColaSync();
   return arreglados;
-});
+};
 
 /**
  * "Volver a bajar todo": para un equipo que quedó distinto. Primero sube lo que tenga pendiente

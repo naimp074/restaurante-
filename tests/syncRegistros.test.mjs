@@ -478,3 +478,58 @@ test('"volver a bajar todo" en un equipo con copia vieja no sube nada viejo', as
   assert.deepEqual(leer('caja', pedidos).map(p => p.id), ['actual']);
   assert.deepEqual(leer('caja', 'restaurant-productos').map(p => p.id), ['carta-1']);
 });
+
+// ---------- Envío a cocina: prioridad y medición de la demora ----------
+test('la comanda se sube antes que mesas, stock o caja', async () => {
+  const orden = [];
+  const upsertOriginal = globalThis.__supabaseFalso.from;
+  globalThis.__supabaseFalso.from = tabla => {
+    const t = upsertOriginal(tabla);
+    return { ...t, upsert: async (filas, opciones) => { orden.push(filas[0].clave); return t.upsert(filas, opciones); } };
+  };
+  try {
+    await en('tablet', async () => {
+      api.writeStore('restaurant-mesas', [{ id: 'm1', estado: 'ocupada' }], 'restaurant-mesas-updated');
+      api.writeStore('restaurant-cajas-diarias', [{ id: 'c1', estado: 'abierta' }], 'restaurant-cajas-updated');
+      guardarPedidos([{ id: 'p1', estado: 'en_preparacion' }]);
+      await api.vaciarColaSync();
+    });
+  } finally {
+    globalThis.__supabaseFalso.from = upsertOriginal;
+  }
+  assert.equal(orden[0], pedidos);
+  assert.deepEqual([...orden].sort(), [pedidos, 'restaurant-cajas-diarias', 'restaurant-mesas'].sort());
+});
+
+test('se anota cuánto tardó en llegar el envío a cocina, y el eco del propio envío no cuenta', async () => {
+  const enviado = new Date(Date.now() - 4000).toISOString();
+  const comanda = { id: 'p-cocina', estado: 'en_preparacion', mesa: { numero: 7 }, historial: [{ id: 'e1', at: enviado, tipo: 'enviado_cocina', detalle: '1x Flan', usuario_nombre: 'Ana' }] };
+  // La pantalla de cocina ya estaba al día (no es la primera vez que abre el sistema).
+  await en('tablet', async () => { guardarPedidos([{ id: 'p-otra', estado: 'cobrado' }]); await api.vaciarColaSync(); });
+  await en('caja', () => api.hidratarDesdeRemoto());
+  await en('tablet', async () => { guardarPedidos([comanda, { id: 'p-otra', estado: 'cobrado' }]); await api.vaciarColaSync(); });
+  // Llega a cocina (la caja hace de pantalla de cocina en esta prueba).
+  await en('caja', () => api.hidratarDesdeRemoto());
+  const demoras = JSON.parse(dispositivos.caja.storage.get('restaurant-demora-cocina') || '[]');
+  assert.equal(demoras.length, 1);
+  assert.equal(demoras[0].mesa, '7');
+  assert.ok(demoras[0].segundos >= 4 && demoras[0].segundos < 60, `tardó ${demoras[0].segundos} s`);
+  // El equipo que lo mandó lo recibe de vuelta (eco): no se anota.
+  await en('tablet', () => api.aplicarRegistrosRemotos(pedidos, [{ registro_id: '#p-cocina', payload: comanda, eliminado: false, updated_at: new Date().toISOString() }]));
+  assert.equal(dispositivos.tablet.storage.get('restaurant-demora-cocina'), undefined);
+  // Volver a recibirlo tampoco suma otra vez.
+  await en('caja', () => api.verificarConServidor());
+  assert.equal(JSON.parse(dispositivos.caja.storage.get('restaurant-demora-cocina')).length, 1);
+});
+
+test('los envíos viejos que bajan al abrir el sistema no cuentan como demora', async () => {
+  const viejo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  await en('tablet', async () => { guardarPedidos([{ id: 'p-otra', estado: 'cobrado' }]); await api.vaciarColaSync(); });
+  await en('caja', () => api.hidratarDesdeRemoto());
+  await en('tablet', async () => {
+    guardarPedidos([{ id: 'p-otra', estado: 'cobrado' }, { id: 'p-viejo', estado: 'en_preparacion', historial: [{ id: 'e', at: viejo, tipo: 'enviado_cocina', detalle: '', usuario_nombre: 'Ana' }] }]);
+    await api.vaciarColaSync();
+  });
+  await en('caja', () => api.hidratarDesdeRemoto());
+  assert.equal(dispositivos.caja.storage.get('restaurant-demora-cocina'), undefined);
+});
