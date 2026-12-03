@@ -9,6 +9,8 @@ import { conEstado } from '../lib/tiempoItem';
 import { itemsParaCocina } from '../lib/cobroComanda';
 import { activarImpresionAuto, htmlComanda, imprimirHtml, useImpresionAuto } from '../lib/comandaCocina';
 import { loadProductos } from '../lib/productosStore';
+import { useStore } from '../lib/storeSync';
+import { demoraCocinaEvento, loadDemorasCocina, resumenDemoras } from '../lib/sync/demoraCocina';
 
 const colorCanal: Record<string, string> = {
   mostrador: 'bg-violet-100 text-violet-700',
@@ -27,6 +29,7 @@ export default function Cocina() {
   const pedidos = usePedidos();
   const [currentTime, setCurrentTime] = useState(new Date());
   const [viewMode, setViewMode] = useState<'cards' | 'list'>('cards');
+  const demoras = resumenDemoras(useStore(demoraCocinaEvento, loadDemorasCocina));
   // Comanda abierta en grande (para leerla bien en la tablet).
   const [abiertaId, setAbiertaId] = useState<string | null>(null);
   const impresionAuto = useImpresionAuto();
@@ -142,7 +145,18 @@ export default function Cocina() {
       </div>
 
       <div className="flex items-center justify-between gap-3">
-        <h2 className="font-semibold text-slate-800">Comandas Activas</h2>
+        <div>
+          <h2 className="font-semibold text-slate-800">Comandas Activas</h2>
+          {demoras && (
+            <p
+              className={`text-xs mt-0.5 ${demoras.promedio > 10 ? 'text-amber-700' : 'text-slate-500'}`}
+              title={`Desde que la moza toca "Enviar a cocina" hasta que llega a este equipo. Últimos ${demoras.cantidad} envíos. Si los relojes de los equipos no coinciden puede salir corrido unos segundos.`}
+            >
+              Llegan en {demoras.promedio.toLocaleString('es-AR')} s en promedio · la más lenta {demoras.peor.segundos.toLocaleString('es-AR')} s
+              {demoras.peor.mesa ? ` (mesa ${demoras.peor.mesa})` : ''}
+            </p>
+          )}
+        </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
         <label
           className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${impresionAuto ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-white text-slate-600'}`}
