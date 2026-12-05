@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import type { DemoraCocina, ViaLlegada } from '../lib/sync/demoraCocina';
 import { numeroComanda } from '../lib/pedidosCanal';
+import { pedirRecibidoEnCocina } from '../lib/recibidoCocina';
 
 const hora = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—');
 const segundos = (n?: number) => (n === undefined ? '—' : n >= 60 ? `${Math.floor(n / 60)} min ${Math.round(n % 60)} s` : `${n.toLocaleString('es-AR')} s`);
@@ -40,7 +41,7 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
             <p className="text-sm text-slate-500">
               Los últimos {demoras.length} envíos que llegaron a este equipo, del más nuevo al más viejo.
               {lentas.length > 0 && ` ${lentas.length} tardaron más de 15 s: ${enLaMoza} por el equipo de la moza y ${enLlegar} en llegar acá.`}
-              {promedioVisto !== undefined && ` Desde que aparece en pantalla, la cocina la ve en ${segundos(promedioVisto)} en promedio.`}
+              {pedirRecibidoEnCocina && promedioVisto !== undefined && ` Desde que aparece en pantalla, la cocina la ve en ${segundos(promedioVisto)} en promedio.`}
             </p>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-600 shrink-0" aria-label="Cerrar">
@@ -65,7 +66,7 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
                   <th className="text-right font-semibold px-3 py-2" title="Lo que tardó en bajar del servidor a este equipo">Servidor → acá</th>
                   <th className="text-left font-semibold px-3 py-2" title="En vivo: llegó sola al instante. Revisión: la trajo la revisión de cada pocos segundos. Verificación: la trajo la revisión completa.">Cómo llegó</th>
                   <th className="text-left font-semibold px-3 py-2" title="Hora en que apareció en esta pantalla">Apareció</th>
-                  <th className="text-right font-semibold px-3 py-2" title="Desde que apareció en pantalla hasta que la cocina tocó Recibido">Cocina lo vio en</th>
+                  {pedirRecibidoEnCocina && <th className="text-right font-semibold px-3 py-2" title="Desde que apareció en pantalla hasta que la cocina tocó Recibido">Cocina lo vio en</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -84,9 +85,11 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
                     <td className={`px-3 py-2 text-right whitespace-nowrap ${color(d.bajada)}`}>{segundos(d.bajada)}</td>
                     <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{d.via ? vias[d.via] : '—'}</td>
                     <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{hora(d.llegado_at)}</td>
-                    <td className={`px-3 py-2 text-right whitespace-nowrap ${d.visto === undefined ? 'text-slate-400' : d.visto > 120 ? 'text-red-600 font-bold' : d.visto > 30 ? 'text-amber-600 font-semibold' : 'text-emerald-700'}`}>
-                      {d.visto === undefined ? 'Sin ver' : segundos(d.visto)}
-                    </td>
+                    {pedirRecibidoEnCocina && (
+                      <td className={`px-3 py-2 text-right whitespace-nowrap ${d.visto === undefined ? 'text-slate-400' : d.visto > 120 ? 'text-red-600 font-bold' : d.visto > 30 ? 'text-amber-600 font-semibold' : 'text-emerald-700'}`}>
+                        {d.visto === undefined ? 'Sin ver' : segundos(d.visto)}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

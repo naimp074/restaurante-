@@ -9,6 +9,12 @@ import { conEvento, type Actor } from './cobroComanda';
  * no por la hora: si el reloj de la tablet está atrasado respecto del celular de la moza, igual cuenta.
  */
 
+/**
+ * Por ahora apagado: las comandas se ven directo, sin tocar "Recibido". Para volver a pedirlo, poner true.
+ * Con false no se tapa ninguna comanda ni se muestra la columna "Cocina lo vio en".
+ */
+export const pedirRecibidoEnCocina = false;
+
 /** Solo se pide "Recibido" para envíos recientes: al actualizar el sistema no se tapan comandas viejas. */
 export const ventanaRecibidoMs = 60 * 60 * 1000;
 
@@ -27,7 +33,8 @@ const enviosVistos = (pedido: Pedido) => new Set(
 );
 
 /** El envío que cocina todavía no marcó como "Recibido", si hay uno reciente. */
-export const envioSinRecibir = (pedido: Pedido, ahora = Date.now()): EventoComanda | undefined => {
+export const envioSinRecibir = (pedido: Pedido, ahora = Date.now(), pedir = pedirRecibidoEnCocina): EventoComanda | undefined => {
+  if (!pedir) return undefined;
   const envio = ultimoEnvio(pedido);
   if (!envio) return undefined;
   const cuando = Date.parse(envio.at);
@@ -41,7 +48,7 @@ export const esAgregado = (pedido: Pedido) =>
 
 /** Marca como visto en cocina el último envío. */
 export const marcarRecibidoEnCocina = (pedido: Pedido, actor: Actor, at = new Date().toISOString()): Pedido => {
-  const envio = envioSinRecibir(pedido, Date.parse(at));
+  const envio = envioSinRecibir(pedido, Date.parse(at), true);
   if (!envio) return pedido;
   const hora = new Date(envio.at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
   return conEvento(pedido, actor, 'recibido_cocina', `Cocina vio el envío de las ${hora} [${envio.id}]`, at);

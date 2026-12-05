@@ -33,10 +33,10 @@ const pedido = items => ({ id: 'ped-abc123xyz', estado: 'abierto', mesa: { numer
 test('una comanda recién enviada queda tapada hasta que tocan Recibido', () => {
   const enviado = Date.parse('2026-12-05T18:00:00.000Z');
   const p = api.enviarACocina(pedido([item('lomo')]), moza, new Date(enviado).toISOString());
-  assert.ok(api.envioSinRecibir(p, enviado + 5000));
+  assert.ok(api.envioSinRecibir(p, enviado + 5000, true));
   assert.equal(api.esAgregado(p), false);
   const visto = api.marcarRecibidoEnCocina(p, cocina, new Date(enviado + 40_000).toISOString());
-  assert.equal(api.envioSinRecibir(visto, enviado + 41_000), undefined);
+  assert.equal(api.envioSinRecibir(visto, enviado + 41_000, true), undefined);
   const evento = visto.historial.at(-1);
   assert.equal(evento.tipo, 'recibido_cocina');
   assert.equal(evento.usuario_nombre, 'Cocina');
@@ -47,7 +47,7 @@ test('aunque el reloj de la tablet esté atrasado respecto del celular, el Recib
   const p = api.enviarACocina(pedido([item('lomo')]), moza, new Date(enviado).toISOString());
   // La tablet marca la hora 20 s antes que el celular.
   const visto = api.marcarRecibidoEnCocina(p, cocina, new Date(enviado - 20_000).toISOString());
-  assert.equal(api.envioSinRecibir(visto, enviado + 1000), undefined);
+  assert.equal(api.envioSinRecibir(visto, enviado + 1000, true), undefined);
 });
 
 test('un agregado vuelve a tapar la comanda y dice que es un agregado', () => {
@@ -56,14 +56,14 @@ test('un agregado vuelve a tapar la comanda y dice que es un agregado', () => {
   p = api.marcarRecibidoEnCocina(p, cocina, new Date(t + 10_000).toISOString());
   p = { ...p, items: [...p.items, item('flan')] };
   p = api.enviarACocina(p, moza, new Date(t + 600_000).toISOString());
-  assert.ok(api.envioSinRecibir(p, t + 601_000));
+  assert.ok(api.envioSinRecibir(p, t + 601_000, true));
   assert.equal(api.esAgregado(p), true);
 });
 
 test('las comandas enviadas hace más de una hora no se tapan', () => {
   const t = Date.parse('2026-12-05T18:00:00.000Z');
   const p = api.enviarACocina(pedido([item('lomo')]), moza, new Date(t).toISOString());
-  assert.equal(api.envioSinRecibir(p, t + 61 * 60_000), undefined);
+  assert.equal(api.envioSinRecibir(p, t + 61 * 60_000, true), undefined);
 });
 
 test('la medición anota cuánto tardó la cocina en verla desde que apareció en pantalla', () => {
@@ -79,4 +79,11 @@ test('la medición anota cuánto tardó la cocina en verla desde que apareció e
   // Un segundo toque no cambia lo anotado.
   api.registrarVistoEnCocina(p.id, api.ultimoEnvio(p).at, t + 90_000);
   assert.equal(api.loadDemorasCocina()[0].visto, 45);
+});
+
+test('apagado: ninguna comanda queda tapada', () => {
+  const t = Date.now();
+  const p = api.enviarACocina(pedido([item('lomo')]), moza, new Date(t).toISOString());
+  assert.equal(api.pedirRecibidoEnCocina, false);
+  assert.equal(api.envioSinRecibir(p, t + 1000), undefined);
 });
