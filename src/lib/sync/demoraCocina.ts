@@ -32,6 +32,10 @@ export type DemoraCocina = {
   /** Del servidor a este equipo. */
   bajada?: number;
   via?: ViaLlegada;
+  /** Cuándo tocaron "Recibido" en la pantalla de cocina (reloj de este equipo). */
+  recibido_at?: string;
+  /** Desde que apareció en pantalla hasta que la cocina tocó "Recibido". */
+  visto?: number;
 };
 
 type EventoMinimo = { id?: string; at?: string; tipo?: string; detalle?: string; usuario_nombre?: string };
@@ -114,4 +118,24 @@ export const resumenDemoras = (demoras: DemoraCocina[], cuantas = 20) => {
   const promedio = ultimas.reduce((suma, d) => suma + d.segundos, 0) / ultimas.length;
   const peor = ultimas.reduce((max, d) => (d.segundos > max.segundos ? d : max), ultimas[0]);
   return { cantidad: ultimas.length, promedio: Math.round(promedio * 10) / 10, peor };
+};
+
+/** Anota cuándo la cocina tocó "Recibido" en ese envío (si este equipo había medido su llegada). */
+export const registrarVistoEnCocina = (pedidoId: string, enviadoAt: string, ahora = Date.now()) => {
+  if (typeof window === 'undefined') return;
+  const demoras = loadDemorasCocina();
+  const i = demoras.findIndex(d => d.pedido_id === pedidoId && d.enviado_at === enviadoAt);
+  if (i < 0 || demoras[i].recibido_at) return;
+  const llegado = Date.parse(demoras[i].llegado_at);
+  demoras[i] = {
+    ...demoras[i],
+    recibido_at: new Date(ahora).toISOString(),
+    visto: Number.isFinite(llegado) ? Math.max(0, seg(ahora - llegado)) : undefined,
+  };
+  try {
+    window.localStorage.setItem(demoraCocinaStorageKey, JSON.stringify(demoras));
+    window.dispatchEvent(new Event(demoraCocinaEvento));
+  } catch {
+    // Sin lugar: es solo para medir.
+  }
 };

@@ -39,6 +39,7 @@ const estadoItemLabels: Record<string, string> = {
 };
 const textoEvento: Record<TipoEventoComanda, string> = {
   enviado_cocina: 'Envió a cocina',
+  recibido_cocina: 'Recibido en cocina',
   item_modificado: 'Corrigió',
   item_eliminado: 'Sacó',
   item_anulado: 'Anuló',
@@ -818,7 +819,7 @@ export default function Pedidos() {
                           <li key={evento.id} className="text-xs text-slate-500">
                             <span className="font-mono text-slate-400">{new Date(evento.at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}</span>
                             {' · '}<span className="font-medium text-slate-700">{evento.usuario_nombre}</span>
-                            {' · '}{textoEvento[evento.tipo]}{evento.detalle ? `: ${evento.detalle}` : ''}
+                            {' · '}{textoEvento[evento.tipo]}{evento.detalle ? `: ${evento.detalle.replace(/\s*\[[^\]]+\]$/, '')}` : ''}
                           </li>
                         ))}
                       </ol>
