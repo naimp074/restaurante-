@@ -53,7 +53,49 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
           {demoras.length === 0 ? (
             <p className="p-8 text-center text-sm text-slate-400">Todavía no llegó ningún envío desde que se actualizó el sistema.</p>
           ) : (
-            <table className="w-full text-sm">
+            <>
+            {/* En el celular: una tarjeta por envío, con todos los datos a la vista. */}
+            <div className="sm:hidden divide-y divide-slate-100">
+              {demoras.map(d => (
+                <div key={`m-${d.pedido_id}|${d.enviado_at}`} className={`px-4 py-3 space-y-2 ${d.segundos > 15 ? 'bg-red-50/40' : ''}`}>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-800">
+                        Mesa {d.mesa || '—'} <span className="font-mono text-xs text-slate-500">#{numeroComanda(d.pedido_id)}</span>
+                      </p>
+                      <p className="text-xs text-slate-500">Enviada {hora(d.enviado_at)}{d.moza ? ` · ${d.moza}` : ''}</p>
+                      {d.detalle && <p className="text-xs text-slate-600 mt-0.5 line-clamp-2">{d.detalle}</p>}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-[11px] text-slate-400">Total</p>
+                      <p className={`text-base ${color(d.segundos)}`}>{segundos(d.segundos)}</p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg bg-slate-50 px-2 py-1.5">
+                      <p className="text-[10px] text-slate-500 leading-tight">Moza → servidor</p>
+                      <p className={`text-sm ${color(d.subida)}`}>{segundos(d.subida)}</p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 px-2 py-1.5">
+                      <p className="text-[10px] text-slate-500 leading-tight">Servidor → acá</p>
+                      <p className={`text-sm ${color(d.bajada)}`}>{segundos(d.bajada)}</p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 px-2 py-1.5">
+                      <p className="text-[10px] text-slate-500 leading-tight">Cómo llegó</p>
+                      <p className="text-sm text-slate-700">{d.via ? vias[d.via] : '—'}</p>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Apareció {hora(d.llegado_at)}
+                    {pedirRecibidoEnCocina && ` · Cocina lo vio en ${d.visto === undefined ? '—' : segundos(d.visto)}`}
+                  </p>
+                  {culpable(d) && <p className="text-[11px] font-medium text-red-600">{culpable(d)}</p>}
+                  {d.subida === undefined && <p className="text-[11px] text-slate-400">Medido antes de la actualización: sin el detalle por partes.</p>}
+                </div>
+              ))}
+            </div>
+
+            <table className="hidden sm:table w-full text-sm">
               <thead className="bg-slate-50 text-xs text-slate-500 sticky top-0">
                 <tr>
                   <th className="text-left font-semibold px-3 py-2">Enviada</th>
@@ -94,6 +136,7 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
                 ))}
               </tbody>
             </table>
+            </>
           )}
         </div>
 
