@@ -16,6 +16,9 @@ export const nombresCanal: Record<CanalPedido, string> = {
 };
 
 /** Cómo se nombra el pedido en caja, cocina y tickets. */
+/** El número corto de la comanda, el mismo que se ve al pedir el cobro (ej: "A1B2C3"). */
+export const numeroComanda = (pedidoId: string) => pedidoId.replace(/^ped-/, '').slice(0, 6).toUpperCase();
+
 export const etiquetaPedido = (pedido?: Pedido | null): string => {
   if (!pedido) return 'Pedido';
   const canal = canalDe(pedido);

@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
 import type { DemoraCocina, ViaLlegada } from '../lib/sync/demoraCocina';
+import { numeroComanda } from '../lib/pedidosCanal';
 
 const hora = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—');
 const segundos = (n?: number) => (n === undefined ? '—' : n >= 60 ? `${Math.floor(n / 60)} min ${Math.round(n % 60)} s` : `${n.toLocaleString('es-AR')} s`);
@@ -52,6 +53,7 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
               <thead className="bg-slate-50 text-xs text-slate-500 sticky top-0">
                 <tr>
                   <th className="text-left font-semibold px-3 py-2">Enviada</th>
+                  <th className="text-left font-semibold px-3 py-2">Comanda</th>
                   <th className="text-left font-semibold px-3 py-2">Mesa</th>
                   <th className="text-left font-semibold px-3 py-2">Qué se mandó</th>
                   <th className="text-left font-semibold px-3 py-2">Quién</th>
@@ -65,6 +67,7 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
                 {demoras.map(d => (
                   <tr key={`${d.pedido_id}|${d.enviado_at}`} className={d.segundos > 15 ? 'bg-red-50/40' : ''}>
                     <td className="px-3 py-2 whitespace-nowrap text-slate-700">{hora(d.enviado_at)}</td>
+                    <td className="px-3 py-2 font-mono text-xs text-slate-700 whitespace-nowrap">#{numeroComanda(d.pedido_id)}</td>
                     <td className="px-3 py-2 text-slate-700">{d.mesa || '—'}</td>
                     <td className="px-3 py-2 text-slate-600 max-w-[16rem]">
                       <span className="line-clamp-2">{d.detalle || '—'}</span>
