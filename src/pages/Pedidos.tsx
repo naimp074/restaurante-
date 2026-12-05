@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, Minus, Trash2, Send, X, Search, Clock, UtensilsCrossed, MessageSquarePlus, Banknote, Pencil, Ban, History, Hourglass, Undo2, ArrowLeftRight, DoorOpen, Printer } from 'lucide-react';
+import { Plus, Minus, Trash2, Send, X, Search, Clock, UtensilsCrossed, MessageSquarePlus, Banknote, Pencil, Ban, History, Hourglass, Undo2, ArrowLeftRight, DoorOpen, Printer, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
 import type { MetodoPago, Mesa, OpcionElegida, Pedido, PedidoItem, Producto, RepartoMixto, TipoEventoComanda } from '../lib/types';
 import { DetalleItem, ElegirOpciones } from '../components/OpcionesProducto';
 import { precioConOpciones, salenIgual, tieneOpciones } from '../lib/opcionesProducto';
@@ -10,7 +10,9 @@ import { estadoOperativoMesa, loadMesas, mesaTienePedidoAbierto, ocuparMesa, sin
 import { useMozas } from '../lib/usuariosStore';
 import { useAuth } from '../contexts/AuthContext';
 import { nuevoId } from '../lib/ids';
-import { withStoreTransaction } from '../lib/storeSync';
+import { useStore, withStoreTransaction } from '../lib/storeSync';
+import { claveSubida, confirmarSubida } from '../lib/sync/cliente';
+import { syncEstadoEvent } from '../lib/sync/estado';
 import { nombreDelLocal } from '../lib/nombreLocal';
 import { esDeSalon } from '../lib/pedidosCanal';
 import RelojItem from '../components/RelojItem';
@@ -78,7 +80,7 @@ const filtrarMesas =(mesas: Mesa[], busqueda: string) => {
 const pedidoAbierto = (pedido: Pedido) => esDeSalon(pedido) && !['cobrado', 'cuenta_corriente', 'cancelado'].includes(pedido.estado);
 
 export default function Pedidos() {
-  const { user } = useAuth();
+  const { user, modoDemo } = useAuth();
   const pedidos = usePedidos();
   const [selectedPedido, setSelectedPedido] = useState<Pedido | null>(() => loadDemoPedidos().find(pedidoAbierto) || null);
   const [showAddProduct, setShowAddProduct] = useState(false);
@@ -90,6 +92,13 @@ export default function Pedidos() {
   const [newMozaId, setNewMozaId] = useState(() => (user && (user.rol === 'moza' || user.rol === 'encargado') ? user.id : ''));
   const borradorId = useRef<string | null>(null);
   const [pedidoError, setPedidoError] = useState('');
+  /**
+   * Cómo va el último "Enviar a cocina": la moza ve si llegó al servidor antes de guardar el celular.
+   * Si se bloquea con la comanda sin subir, cocina la recibe recién cuando lo vuelve a prender.
+   */
+  const [envioCocina, setEnvioCocina] = useState<{ estado: 'enviando' | 'lento' | 'ok' | 'sin_conexion' | 'error'; mesa: string } | null>(null);
+  const envioActual = useRef(0);
+  const pedidosSubidos = useStore(syncEstadoEvent, () => claveSubida());
   /** Cambio de precio a mano de un producto de la comanda (admin, encargado, cajero). */
   const [editandoPrecio, setEditandoPrecio] = useState<{ itemId: string; precio: string; motivo: string } | null>(null);
   // Producto al que se le están eligiendo opciones; con item, se está corrigiendo uno ya cargado.
@@ -258,10 +267,37 @@ export default function Pedidos() {
     setPedidoError('');
   };
 
+  /** Sube ya la comanda y avisa si llegó; si tarda, pide no bloquear el celular. */
+  const confirmarEnvioCocina = async (mesa: string) => {
+    if (modoDemo) return;
+    const id = ++envioActual.current;
+    setEnvioCocina({ estado: 'enviando', mesa });
+    const lento = window.setTimeout(() => {
+      if (envioActual.current === id) setEnvioCocina({ estado: 'lento', mesa });
+    }, 4000);
+    const resultado = await confirmarSubida();
+    window.clearTimeout(lento);
+    if (envioActual.current !== id) return;
+    setEnvioCocina({ estado: resultado, mesa });
+    if (resultado === 'ok') {
+      window.setTimeout(() => { if (envioActual.current === id) setEnvioCocina(null); }, 4000);
+    }
+  };
+
   const sendToKitchen = () => {
     if (!selectedPedido) return;
     updatePedido(enviarACocina(selectedPedido, actor));
+    void confirmarEnvioCocina(selectedPedido.mesa?.nombre || (selectedPedido.mesa ? `Mesa ${selectedPedido.mesa.numero}` : 'la comanda'));
   };
+
+  // Si no había llegado (sin señal) y después se mandó sola, el aviso rojo pasa a "llegó".
+  useEffect(() => {
+    if (pedidosSubidos && envioCocina && (envioCocina.estado === 'sin_conexion' || envioCocina.estado === 'error')) {
+      setEnvioCocina({ estado: 'ok', mesa: envioCocina.mesa });
+      const id = envioActual.current;
+      window.setTimeout(() => { if (envioActual.current === id) setEnvioCocina(null); }, 4000);
+    }
+  }, [pedidosSubidos, envioCocina]);
 
   /** Cambios del cobro: se aplican sobre lo guardado, no sobre lo que muestra la pantalla. */
   const guardarCobro = (cambio: (pedido: Pedido) => Pedido): string => {
@@ -862,6 +898,40 @@ export default function Pedidos() {
                       <Printer size={16} />Imprimir cuenta (la mesa sigue abierta)
                     </button>
                     {cuentaError && <p className="mt-1 text-xs text-red-600">{cuentaError}</p>}
+                  </div>
+                )}
+                {envioCocina && (
+                  <div
+                    role="status"
+                    className={`mb-2 rounded-xl border px-3 py-2.5 text-sm font-semibold flex items-start gap-2 ${
+                      envioCocina.estado === 'ok'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : envioCocina.estado === 'enviando'
+                        ? 'bg-slate-50 border-slate-200 text-slate-700'
+                        : envioCocina.estado === 'lento'
+                        ? 'bg-amber-50 border-amber-300 text-amber-900'
+                        : 'bg-red-50 border-red-300 text-red-800'
+                    }`}
+                  >
+                    {envioCocina.estado === 'ok' ? <CheckCircle2 size={18} className="shrink-0" />
+                      : envioCocina.estado === 'enviando' || envioCocina.estado === 'lento' ? <Loader2 size={18} className="shrink-0 animate-spin" />
+                      : <AlertTriangle size={18} className="shrink-0" />}
+                    <div className="flex-1">
+                      {envioCocina.estado === 'ok' && <p>{envioCocina.mesa}: llegó a cocina.</p>}
+                      {envioCocina.estado === 'enviando' && <p>Enviando {envioCocina.mesa} a cocina…</p>}
+                      {envioCocina.estado === 'lento' && <p>Todavía enviando {envioCocina.mesa}… No bloquees el celular hasta que diga que llegó.</p>}
+                      {envioCocina.estado === 'sin_conexion' && <p>Sin señal: {envioCocina.mesa} NO llegó a cocina. No bloquees el celular; se manda sola cuando vuelva la conexión.</p>}
+                      {envioCocina.estado === 'error' && <p>{envioCocina.mesa} NO llegó a cocina. Tocá reintentar y no bloquees el celular.</p>}
+                      {(envioCocina.estado === 'sin_conexion' || envioCocina.estado === 'error') && (
+                        <button
+                          type="button"
+                          onClick={() => void confirmarEnvioCocina(envioCocina.mesa)}
+                          className="mt-1.5 rounded-lg bg-red-600 hover:bg-red-500 px-3 py-1.5 text-xs font-bold text-white"
+                        >
+                          Reintentar
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
                 {pendingItemsToKitchen.length > 0 || esBorrador || !tieneItems ? (

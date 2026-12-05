@@ -552,3 +552,45 @@ test('cada envío se divide en lo que tardó el equipo de la moza y lo que tard�
     assert.equal(d.via, 'en_vivo');
   });
 });
+
+// ---------- "Enviar a cocina" confirma si llegó ----------
+test('confirmarSubida: la comanda sube ya y avisa que llegó', async () => {
+  await en('tablet', async () => {
+    guardarPedidos([{ id: 'p-conf', estado: 'en_preparacion' }]);
+    assert.equal(api.claveSubida(pedidos), false);
+    assert.equal(await api.confirmarSubida(pedidos), 'ok');
+    assert.equal(api.claveSubida(pedidos), true);
+  });
+  const enServidor = servidor.filas.get(`${pedidos}|#p-conf`);
+  assert.ok(enServidor, 'quedó en el servidor');
+});
+
+test('confirmarSubida: sin señal avisa que no llegó y queda para mandarse sola', async () => {
+  await en('tablet', async () => {
+    guardarPedidos([{ id: 'p-sin', estado: 'en_preparacion' }]);
+    globalThis.navigator.onLine = false;
+    try {
+      assert.equal(await api.confirmarSubida(pedidos), 'sin_conexion');
+      assert.equal(api.claveSubida(pedidos), false);
+    } finally {
+      globalThis.navigator.onLine = true;
+    }
+    assert.equal(await api.confirmarSubida(pedidos), 'ok');
+  });
+});
+
+test('confirmarSubida: si el servidor falla avisa error', async () => {
+  const fromOriginal = globalThis.__supabaseFalso.from;
+  globalThis.__supabaseFalso.from = tabla => {
+    const t = fromOriginal(tabla);
+    return { ...t, upsert: async () => ({ error: { code: '500', message: 'caído' } }) };
+  };
+  try {
+    await en('tablet', async () => {
+      guardarPedidos([{ id: 'p-err', estado: 'en_preparacion' }]);
+      assert.equal(await api.confirmarSubida(pedidos), 'error');
+    });
+  } finally {
+    globalThis.__supabaseFalso.from = fromOriginal;
+  }
+});

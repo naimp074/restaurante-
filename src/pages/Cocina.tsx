@@ -15,6 +15,7 @@ import { DetalleDemorasCocina } from '../components/DetalleDemorasCocina';
 import { registrarVistoEnCocina } from '../lib/sync/demoraCocina';
 import { envioSinRecibir, esAgregado, marcarRecibidoEnCocina } from '../lib/recibidoCocina';
 import { useAuth } from '../contexts/AuthContext';
+import { pedirRevisionRapida } from '../lib/sync/estado';
 
 const colorCanal: Record<string, string> = {
   mostrador: 'bg-violet-100 text-violet-700',
@@ -66,6 +67,38 @@ export default function Cocina() {
   useEffect(() => {
     const interval = setInterval(() => setCurrentTime(new Date()), 1000);
     return () => clearInterval(interval);
+  }, []);
+
+  // Mientras está abierta la pantalla de cocina: se revisa el servidor cada pocos segundos
+  // y se le pide al equipo que no apague la pantalla (si se apaga, las comandas llegan al volver a prenderla).
+  const [pantallaPrendida, setPantallaPrendida] = useState(false);
+  useEffect(() => {
+    const soltarRevision = pedirRevisionRapida();
+    type Bloqueo = { release: () => Promise<void>; addEventListener: (tipo: 'release', fn: () => void) => void };
+    const wakeLock = (navigator as Navigator & { wakeLock?: { request: (tipo: 'screen') => Promise<Bloqueo> } }).wakeLock;
+    let bloqueo: Bloqueo | null = null;
+    let activo = true;
+    const pedir = async () => {
+      if (!wakeLock || document.visibilityState !== 'visible' || bloqueo) return;
+      try {
+        bloqueo = await wakeLock.request('screen');
+        if (!activo) { void bloqueo.release(); bloqueo = null; return; }
+        setPantallaPrendida(true);
+        bloqueo.addEventListener('release', () => { bloqueo = null; setPantallaPrendida(false); });
+      } catch {
+        setPantallaPrendida(false);
+      }
+    };
+    // El navegador suelta el bloqueo al cambiar de pestaña o apagar la pantalla: se pide de nuevo al volver.
+    const alVolver = () => { if (document.visibilityState === 'visible') void pedir(); };
+    void pedir();
+    document.addEventListener('visibilitychange', alVolver);
+    return () => {
+      activo = false;
+      soltarRevision();
+      document.removeEventListener('visibilitychange', alVolver);
+      if (bloqueo) void bloqueo.release();
+    };
   }, []);
 
   const getElapsed = (timestamp: string) => {
@@ -172,6 +205,11 @@ export default function Cocina() {
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="font-semibold text-slate-800">Comandas Activas</h2>
+          {!pantallaPrendida && (
+            <p className="text-xs text-amber-700 mt-0.5" title="Este navegador no deja mantener la pantalla prendida: configurá el equipo para que no se apague.">
+              Esta pantalla se puede apagar sola: si se apaga, las comandas llegan recién al prenderla.
+            </p>
+          )}
           {demoras && (
             <button
               type="button"

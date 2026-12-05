@@ -2,7 +2,7 @@ import { supabase } from '../supabase';
 import { applyStoreLocally, emitStoreEvent, guardarTexto, leerTexto } from '../storeSync';
 import type { Rol } from '../types';
 import { clavesSync, documentoPorClave, documentosSync } from './documentos';
-import { loadColaSync, saveColaSync, setEstadoSync } from './estado';
+import { loadColaSync, loadEstadoSync, saveColaSync, setEstadoSync } from './estado';
 import { puedeEscribirClave, puedeEscribirRegistro } from './permisos';
 import { aplanar, baseDe, cambiosDesde, fusionarRemotos, huella, rearmar, reemplazarConRemotos, type CambioLocal, type RegistroRemoto } from './registros';
 import { clavesConBaseCompleta, resolverConflicto } from './conflictos';
@@ -410,6 +410,33 @@ export const vaciarColaSync = () => enSerie(async () => {
     programarReintento();
   }
 });
+
+export type ResultadoSubida = 'ok' | 'sin_conexion' | 'error';
+
+/**
+ * Sube ya lo pendiente, sin la espera corta de siempre, y dice si esa clave llegó al servidor.
+ * La usa "Enviar a cocina": la moza ve "✓ En cocina" o un aviso si no llegó, en vez de bloquear el celular
+ * con la comanda todavía sin subir (así salían demoras de varios minutos).
+ */
+export const confirmarSubida = async (clave = clavePedidos): Promise<ResultadoSubida> => {
+  if (!supabase) return 'ok';
+  if (typeof window !== 'undefined' && flushTimer) {
+    window.clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
+  for (let intento = 0; intento < 3; intento += 1) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return 'sin_conexion';
+    await vaciarColaSync();
+    if (!loadColaSync().includes(clave)) return 'ok';
+    // Si cambió algo mientras se subía, queda en la cola sin error: se vuelve a subir enseguida.
+    if (loadEstadoSync().error) break;
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return 'sin_conexion';
+  return loadColaSync().includes(clave) ? 'error' : 'ok';
+};
+
+/** Si esa clave ya no tiene nada sin subir (para saber cuándo se mandó sola tras un corte). */
+export const claveSubida = (clave = clavePedidos) => !loadColaSync().includes(clave);
 
 /** Primera vez con sync por registro: trae los documentos del sistema anterior. */
 const migrarDocumentosViejos = async (localId: string) => {
