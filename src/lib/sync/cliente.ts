@@ -7,7 +7,7 @@ import { puedeEscribirClave, puedeEscribirRegistro } from './permisos';
 import { aplanar, baseDe, cambiosDesde, fusionarRemotos, huella, rearmar, reemplazarConRemotos, type CambioLocal, type RegistroRemoto } from './registros';
 import { clavesConBaseCompleta, resolverConflicto } from './conflictos';
 import { consumirAutorizacion, esBorradoMasivo } from './borradoMasivo';
-import { registrarLlegadasACocina } from './demoraCocina';
+import { registrarLlegadasACocina, type ViaLlegada } from './demoraCocina';
 
 export { autorizarBorradoMasivo, esBorradoMasivo } from './borradoMasivo';
 
@@ -231,7 +231,11 @@ const refrescarClave = async (localId: string, clave: string) => {
 
 const clavePedidos = 'restaurant-demo-pedidos';
 
-export const aplicarRegistrosRemotos = (clave: string, filas: (RegistroRemoto & { updated_at?: string })[]) => {
+export const aplicarRegistrosRemotos = (
+  clave: string,
+  filas: (RegistroRemoto & { updated_at?: string })[],
+  via: ViaLlegada = 'revision',
+) => {
   if (!documentoPorClave(clave) || !filas.length) return;
   const local = parseLocal(clave);
   if (clave === clavePedidos) {
@@ -240,7 +244,7 @@ export const aplicarRegistrosRemotos = (clave: string, filas: (RegistroRemoto & 
     if (Array.isArray(local)) local.forEach(item => { if (item && typeof item === 'object' && 'id' in item) previos.set(String((item as { id: unknown }).id), item); });
     registrarLlegadasACocina(filas
       .filter(fila => !fila.eliminado && fila.payload)
-      .map(fila => ({ payload: fila.payload, local: previos.get(String((fila.payload as { id?: unknown }).id)) })));
+      .map(fila => ({ payload: fila.payload, local: previos.get(String((fila.payload as { id?: unknown }).id)), updated_at: fila.updated_at })), via);
   }
   const resultado = fusionarRemotos(local, loadBases()[clave] || {}, filas);
   if (resultado) {
@@ -547,7 +551,7 @@ export const verificarConServidor = async () => {
           // Datos que este rol solo puede leer y que quedaron distintos: manda el servidor.
           await refrescarClave(localId, clave);
         } else {
-          aplicarRegistrosRemotos(clave, filas);
+          aplicarRegistrosRemotos(clave, filas, 'verificacion');
           if (!loadColaSync().includes(clave) && cambiosDesde(parseLocal(clave), loadBases()[clave] || {}).length) encolarClave(clave);
         }
         return leerTexto(clave) !== antes;

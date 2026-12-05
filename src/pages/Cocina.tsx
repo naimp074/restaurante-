@@ -11,6 +11,7 @@ import { activarImpresionAuto, htmlComanda, imprimirHtml, useImpresionAuto } fro
 import { loadProductos } from '../lib/productosStore';
 import { useStore } from '../lib/storeSync';
 import { demoraCocinaEvento, loadDemorasCocina, resumenDemoras } from '../lib/sync/demoraCocina';
+import { DetalleDemorasCocina } from '../components/DetalleDemorasCocina';
 
 const colorCanal: Record<string, string> = {
   mostrador: 'bg-violet-100 text-violet-700',
@@ -29,7 +30,9 @@ export default function Cocina() {
   const pedidos = usePedidos();
   const [currentTime, setCurrentTime] = useState(new Date());
   const [viewMode, setViewMode] = useState<'cards' | 'list'>('cards');
-  const demoras = resumenDemoras(useStore(demoraCocinaEvento, loadDemorasCocina));
+  const listaDemoras = useStore(demoraCocinaEvento, loadDemorasCocina);
+  const demoras = resumenDemoras(listaDemoras);
+  const [verDemoras, setVerDemoras] = useState(false);
   // Comanda abierta en grande (para leerla bien en la tablet).
   const [abiertaId, setAbiertaId] = useState<string | null>(null);
   const impresionAuto = useImpresionAuto();
@@ -148,13 +151,15 @@ export default function Cocina() {
         <div>
           <h2 className="font-semibold text-slate-800">Comandas Activas</h2>
           {demoras && (
-            <p
-              className={`text-xs mt-0.5 ${demoras.promedio > 10 ? 'text-amber-700' : 'text-slate-500'}`}
+            <button
+              type="button"
+              onClick={() => setVerDemoras(true)}
+              className={`block text-left text-xs mt-0.5 underline decoration-dotted underline-offset-2 hover:text-slate-800 ${demoras.promedio > 10 ? 'text-amber-700' : 'text-slate-500'}`}
               title={`Desde que la moza toca "Enviar a cocina" hasta que llega a este equipo. Últimos ${demoras.cantidad} envíos. Si los relojes de los equipos no coinciden puede salir corrido unos segundos.`}
             >
               Llegan en {demoras.promedio.toLocaleString('es-AR')} s en promedio · la más lenta {demoras.peor.segundos.toLocaleString('es-AR')} s
-              {demoras.peor.mesa ? ` (mesa ${demoras.peor.mesa})` : ''}
-            </p>
+              {demoras.peor.mesa ? ` (mesa ${demoras.peor.mesa})` : ''} · ver comanda por comanda
+            </button>
           )}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -355,6 +360,7 @@ export default function Cocina() {
           </div>
         );
       })()}
+      {verDemoras && <DetalleDemorasCocina demoras={listaDemoras} onClose={() => setVerDemoras(false)} />}
     </div>
   );
 }
