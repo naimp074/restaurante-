@@ -47,3 +47,14 @@ export const saveColaSync = (cola: string[]) => {
   applyStoreLocally(colaStorageKey, cola, syncEstadoEvent);
   setEstadoSync({ pendiente: cola.length });
 };
+
+/**
+ * Pantalla que tiene que estar al segundo (la de cocina): mientras está abierta se revisa más seguido,
+ * aunque el canal en vivo diga que está conectado (a veces queda "conectado" sin recibir nada).
+ */
+let revisionRapida = 0;
+export const pedirRevisionRapida = () => {
+  revisionRapida += 1;
+  return () => { revisionRapida = Math.max(0, revisionRapida - 1); };
+};
+export const hayRevisionRapida = () => revisionRapida > 0;

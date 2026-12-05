@@ -12,7 +12,7 @@ import {
   resetLocalIdSync,
   resolverLocalId,
 } from './cliente';
-import { loadColaSync, loadEstadoSync, setEstadoSync } from './estado';
+import { hayRevisionRapida, loadColaSync, loadEstadoSync, setEstadoSync } from './estado';
 
 /**
  * Revisión de respaldo: aunque el canal en vivo falle en silencio, cada equipo se pone al día solo.
@@ -20,6 +20,10 @@ import { loadColaSync, loadEstadoSync, setEstadoSync } from './estado';
  */
 const respaldoEnVivoMs = 10_000;
 const respaldoSinVivoMs = 3_000;
+/** En la pantalla de cocina se revisa cada pocos segundos, esté o no el canal en vivo. */
+const respaldoRapidoMs = 3_000;
+/** Si la pantalla estuvo apagada o el canal caído más que esto, se vuelve a conectar el canal en vivo. */
+const reconectarTrasMs = 20_000;
 /** Cada tanto se compara todo con el servidor (solo ids y horas): nada puede quedar distinto para siempre. */
 const verificacionMs = 3 * 60_000;
 
@@ -63,16 +67,17 @@ export default function SyncProvider({ children }: { children: ReactNode }) {
     let cancelado = false;
     let channel: ReturnType<typeof client.channel> | null = null;
 
-    const iniciar = async () => {
-      await hidratarDesdeRemoto();
-      if (cancelado) return;
-      const localId = await resolverLocalId().catch(() => '');
-      if (cancelado || !localId) return;
-      channel = client
-        .channel(`sync-local-${localId}`)
+    let localIdCanal = '';
+    let caidoDesde = 0;
+    const conectarCanal = () => {
+      if (cancelado || !localIdCanal) return;
+      if (channel) { void client.removeChannel(channel); channel = null; }
+      caidoDesde = Date.now();
+      const este = client
+        .channel(`sync-local-${localIdCanal}-${Date.now()}`)
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'sync_registros', filter: `local_id=eq.${localId}` },
+          { event: '*', schema: 'public', table: 'sync_registros', filter: `local_id=eq.${localIdCanal}` },
           payload => {
             const fila = payload.new as {
               clave?: string;
@@ -89,14 +94,39 @@ export default function SyncProvider({ children }: { children: ReactNode }) {
               updated_at: fila.updated_at,
             }], 'en_vivo');
           },
-        )
-        // Al suscribirse o reconectarse: lo que pasó mientras el canal estaba caído no llega solo.
-        .subscribe(estado => {
-          if (cancelado) return;
+        );
+      channel = este;
+      // Al suscribirse o reconectarse: lo que pasó mientras el canal estaba caído no llega solo.
+      este.subscribe(estado => {
+          // El aviso de cierre de un canal ya reemplazado no pisa el estado del nuevo.
+          if (cancelado || channel !== este) return;
           setEstadoSync({ enVivo: estado === 'SUBSCRIBED' });
-          if (estado === 'SUBSCRIBED') void hidratarDesdeRemoto();
+          if (estado === 'SUBSCRIBED') {
+            caidoDesde = 0;
+            void hidratarDesdeRemoto();
+          } else if (!caidoDesde) {
+            caidoDesde = Date.now();
+          }
         });
     };
+
+    const iniciar = async () => {
+      await hidratarDesdeRemoto();
+      if (cancelado) return;
+      localIdCanal = await resolverLocalId().catch(() => '');
+      if (cancelado || !localIdCanal) return;
+      conectarCanal();
+    };
+
+    // Al volver a prender la pantalla después de un rato, el canal en vivo suele haber quedado muerto
+    // aunque diga "conectado": se vuelve a conectar y se baja lo pendiente en el momento.
+    let ocultaDesde = 0;
+    const alCambiarVisibilidad = () => {
+      if (document.visibilityState === 'hidden') { ocultaDesde = Date.now(); return; }
+      if (ocultaDesde && Date.now() - ocultaDesde > reconectarTrasMs) conectarCanal();
+      ocultaDesde = 0;
+    };
+    document.addEventListener('visibilitychange', alCambiarVisibilidad);
 
     let ultimaVerificacion = 0;
     const verificar = () => {
@@ -110,7 +140,10 @@ export default function SyncProvider({ children }: { children: ReactNode }) {
     const respaldo = window.setInterval(() => {
       if (!navigator.onLine || document.visibilityState !== 'visible') return;
       if (Date.now() - ultimaVerificacion >= verificacionMs) { verificar(); return; }
-      const cada = loadEstadoSync().enVivo ? respaldoEnVivoMs : respaldoSinVivoMs;
+      const enVivo = loadEstadoSync().enVivo;
+      // Canal caído hace rato: se reconecta solo (antes quedaba revisando cada 3 s para siempre).
+      if (!enVivo && caidoDesde && Date.now() - caidoDesde > reconectarTrasMs) conectarCanal();
+      const cada = hayRevisionRapida() ? respaldoRapidoMs : enVivo ? respaldoEnVivoMs : respaldoSinVivoMs;
       if (Date.now() - ultimaRevision < cada) return;
       ultimaRevision = Date.now();
       void hidratarDesdeRemoto();
@@ -118,6 +151,7 @@ export default function SyncProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelado = true;
       window.clearInterval(respaldo);
+      document.removeEventListener('visibilitychange', alCambiarVisibilidad);
       setEstadoSync({ enVivo: false });
       resetLocalIdSync();
       if (channel) void client.removeChannel(channel);
