@@ -87,7 +87,7 @@ export default function SyncProvider({ children }: { children: ReactNode }) {
               payload: fila.payload ?? null,
               eliminado: Boolean(fila.eliminado),
               updated_at: fila.updated_at,
-            }]);
+            }], 'en_vivo');
           },
         )
         // Al suscribirse o reconectarse: lo que pasó mientras el canal estaba caído no llega solo.

@@ -82,6 +82,7 @@ const api = await compilar(`
   export * from './src/lib/sync/estado';
   export * from './src/lib/storeSync';
   export * from './src/lib/ids';
+  export { registrarLlegadasACocina, loadDemorasCocina } from './src/lib/sync/demoraCocina';
 `, 'syncRegistros');
 
 // ---------- Dispositivos ----------
@@ -513,6 +514,10 @@ test('se anota cuánto tardó en llegar el envío a cocina, y el eco del propio 
   const demoras = JSON.parse(dispositivos.caja.storage.get('restaurant-demora-cocina') || '[]');
   assert.equal(demoras.length, 1);
   assert.equal(demoras[0].mesa, '7');
+  assert.equal(demoras[0].detalle, '1x Flan');
+  assert.equal(demoras[0].moza, 'Ana');
+  assert.equal(demoras[0].via, 'revision');
+  assert.ok(demoras[0].servidor_at, 'guarda la hora del servidor');
   assert.ok(demoras[0].segundos >= 4 && demoras[0].segundos < 60, `tardó ${demoras[0].segundos} s`);
   // El equipo que lo mandó lo recibe de vuelta (eco): no se anota.
   await en('tablet', () => api.aplicarRegistrosRemotos(pedidos, [{ registro_id: '#p-cocina', payload: comanda, eliminado: false, updated_at: new Date().toISOString() }]));
@@ -532,4 +537,18 @@ test('los envíos viejos que bajan al abrir el sistema no cuentan como demora', 
   });
   await en('caja', () => api.hidratarDesdeRemoto());
   assert.equal(dispositivos.caja.storage.get('restaurant-demora-cocina'), undefined);
+});
+
+test('cada envío se divide en lo que tardó el equipo de la moza y lo que tardó en llegar', async () => {
+  await en('caja', async () => {
+    const enviado = Date.parse('2026-12-05T18:00:00.000Z');
+    const comanda = { id: 'p9', mesa: { numero: 9 }, historial: [{ id: 'e', at: new Date(enviado).toISOString(), tipo: 'enviado_cocina', detalle: '2x Milanesa', usuario_nombre: 'Lu' }] };
+    // El celular la subió 150 s después (se bloqueó) y llegó a cocina 2 s más tarde, en vivo.
+    api.registrarLlegadasACocina([{ payload: comanda, updated_at: new Date(enviado + 150_000).toISOString() }], 'en_vivo', enviado + 152_000);
+    const [d] = api.loadDemorasCocina();
+    assert.equal(d.segundos, 152);
+    assert.equal(d.subida, 150);
+    assert.equal(d.bajada, 2);
+    assert.equal(d.via, 'en_vivo');
+  });
 });
