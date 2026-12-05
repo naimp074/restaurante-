@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Banknote, Send, X } from 'lucide-react';
 import type { MetodoPago, Pedido, RepartoMixto } from '../lib/types';
 import { errorReparto, mediosReparto, mediosSolicitud, totalReparto } from '../lib/cobroComanda';
-import { etiquetaPedido } from '../lib/pedidosCanal';
+import { etiquetaPedido, numeroComanda } from '../lib/pedidosCanal';
 import { DetalleItem } from './OpcionesProducto';
 
 type Props = {
@@ -73,7 +73,7 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
               <Banknote size={20} className="text-emerald-600" />Cobrar comanda
             </h3>
             <p className="text-sm text-slate-500">
-              {etiquetaPedido(pedido)} · Comanda #{pedido.id.replace(/^ped-/, '').slice(0, 6).toUpperCase()}
+              {etiquetaPedido(pedido)} · Comanda #{numeroComanda(pedido.id)}
             </p>
           </div>
           <button type="button" onClick={onCerrar} disabled={enviando} className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100" aria-label="Cerrar">
