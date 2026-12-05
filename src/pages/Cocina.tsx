@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Clock, Check, ChefHat, Bell, AlertCircle, Maximize2, Printer, X } from 'lucide-react';
+import { Clock, Check, ChefHat, Bell, AlertCircle, Maximize2, Printer, X, Eye } from 'lucide-react';
 import type { Pedido, EstadoItem } from '../lib/types';
 import { loadDemoPedidos, saveDemoPedidos, usePedidos } from '../lib/demoStore';
 import { canalDe, etiquetaPedido } from '../lib/pedidosCanal';
@@ -12,6 +12,9 @@ import { loadProductos } from '../lib/productosStore';
 import { useStore } from '../lib/storeSync';
 import { demoraCocinaEvento, loadDemorasCocina, resumenDemoras } from '../lib/sync/demoraCocina';
 import { DetalleDemorasCocina } from '../components/DetalleDemorasCocina';
+import { registrarVistoEnCocina } from '../lib/sync/demoraCocina';
+import { envioSinRecibir, esAgregado, marcarRecibidoEnCocina } from '../lib/recibidoCocina';
+import { useAuth } from '../contexts/AuthContext';
 
 const colorCanal: Record<string, string> = {
   mostrador: 'bg-violet-100 text-violet-700',
@@ -36,6 +39,23 @@ export default function Cocina() {
   // Comanda abierta en grande (para leerla bien en la tablet).
   const [abiertaId, setAbiertaId] = useState<string | null>(null);
   const impresionAuto = useImpresionAuto();
+  const { user } = useAuth();
+
+  /** Tocaron "Recibido": se ve el pedido y queda anotado cuándo lo vio la cocina. */
+  const recibir = (pedidoId: string) => {
+    const at = new Date().toISOString();
+    let enviadoAt: string | undefined;
+    saveDemoPedidos(loadDemoPedidos().map(p => {
+      if (p.id !== pedidoId) return p;
+      enviadoAt = envioSinRecibir(p, Date.parse(at))?.at;
+      return marcarRecibidoEnCocina(p, { id: user?.id, nombre: user?.nombre || 'Cocina', rol: user?.rol }, at);
+    }));
+    if (enviadoAt) registrarVistoEnCocina(pedidoId, enviadoAt, Date.parse(at));
+  };
+
+  /** Desde cuándo está en esta pantalla un envío: la hora en que llegó a este equipo, o la del envío. */
+  const enPantallaDesde = (pedidoId: string, enviadoAt: string) =>
+    listaDemoras.find(d => d.pedido_id === pedidoId && d.enviado_at === enviadoAt)?.llegado_at || enviadoAt;
 
   /** Vuelve a sacar en papel lo que está en cocina de esa comanda. */
   const reimprimir = (pedido: Pedido) => {
@@ -112,7 +132,9 @@ export default function Cocina() {
   const pendingItems = enCocina.flatMap(p => itemsParaCocina(p).filter(i => i.estado === 'pendiente')).length;
   const inProgressItems = enCocina.flatMap(p => itemsParaCocina(p).filter(i => i.estado === 'en_preparacion')).length;
   const readyItems = enCocina.flatMap(p => itemsParaCocina(p).filter(i => i.estado === 'listo')).length;
-  const abierta = abiertaId ? activeOrders.find(p => p.id === abiertaId) || null : null;
+  const abiertaPedido = abiertaId ? activeOrders.find(p => p.id === abiertaId) || null : null;
+  // Una comanda sin "Recibido" no se abre en grande: primero hay que tocar Recibido.
+  const abierta = abiertaPedido && !envioSinRecibir(abiertaPedido, currentTime.getTime()) ? abiertaPedido : null;
 
   return (
     <div className="h-full flex flex-col space-y-4">
@@ -202,6 +224,38 @@ export default function Cocina() {
             const { min, sec, total } = getElapsed(pedido.hora_apertura);
             const timerColor = getTimerColor(total);
             const activeItems = itemsParaCocina(pedido).filter(i => i.estado !== 'entregado');
+            const sinRecibir = envioSinRecibir(pedido, currentTime.getTime());
+
+            if (sinRecibir) {
+              const espera = getElapsed(enPantallaDesde(pedido.id, sinRecibir.at));
+              return (
+                <div key={pedido.id} className="bg-white rounded-2xl border-2 border-amber-400 shadow-lg shadow-amber-100 overflow-hidden">
+                  <div className="px-4 py-3 flex items-center justify-between gap-3 bg-amber-50">
+                    <div className="min-w-0">
+                      <span className="text-lg font-bold text-slate-800">{etiquetaPedido(pedido)}</span>
+                      {pedido.empleado?.nombre && <span className="text-sm text-slate-500 ml-2">{pedido.empleado.nombre}</span>}
+                      <p className="text-xs font-bold uppercase tracking-wide text-amber-700 mt-0.5">
+                        {esAgregado(pedido) ? 'Agregado nuevo' : 'Comanda nueva'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono font-bold text-amber-700" title="Hace cuánto está en esta pantalla sin que la vean">
+                      <Clock size={16} />
+                      <span>{String(espera.min).padStart(2, '0')}:{String(Math.max(0, espera.sec)).padStart(2, '0')}</span>
+                    </div>
+                  </div>
+                  <div className="p-4">
+                    <button
+                      type="button"
+                      onClick={() => recibir(pedido.id)}
+                      className="w-full min-h-[72px] rounded-2xl bg-amber-500 hover:bg-amber-400 text-white text-xl font-bold flex items-center justify-center gap-2 animate-pulse"
+                    >
+                      <Eye size={24} />Recibido
+                    </button>
+                    <p className="mt-2 text-center text-xs text-slate-500">Tocá para ver el pedido</p>
+                  </div>
+                </div>
+              );
+            }
 
             return (
               <div

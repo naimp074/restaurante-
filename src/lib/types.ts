@@ -341,6 +341,7 @@ export interface SolicitudCobro {
 
 export type TipoEventoComanda =
   | 'enviado_cocina'
+  | 'recibido_cocina'
   | 'item_modificado'
   | 'item_eliminado'
   | 'item_anulado'

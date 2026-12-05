@@ -28,16 +28,19 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
   const lentas = demoras.filter(d => d.segundos > 15);
   const enLaMoza = lentas.filter(d => d.subida !== undefined && d.bajada !== undefined && d.subida >= d.bajada).length;
   const enLlegar = lentas.filter(d => d.subida !== undefined && d.bajada !== undefined && d.subida < d.bajada).length;
+  const vistas = demoras.filter(d => d.visto !== undefined);
+  const promedioVisto = vistas.length ? Math.round(vistas.reduce((suma, d) => suma + (d.visto as number), 0) / vistas.length) : undefined;
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-end sm:items-center justify-center z-[60] p-0 sm:p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col">
         <div className="flex items-start justify-between gap-4 p-5 border-b border-slate-100">
           <div>
             <h3 className="font-bold text-slate-800 text-lg">Cuánto tarda cada comanda en llegar</h3>
             <p className="text-sm text-slate-500">
               Los últimos {demoras.length} envíos que llegaron a este equipo, del más nuevo al más viejo.
               {lentas.length > 0 && ` ${lentas.length} tardaron más de 15 s: ${enLaMoza} por el equipo de la moza y ${enLlegar} en llegar acá.`}
+              {promedioVisto !== undefined && ` Desde que aparece en pantalla, la cocina la ve en ${segundos(promedioVisto)} en promedio.`}
             </p>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-600 shrink-0" aria-label="Cerrar">
@@ -61,6 +64,8 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
                   <th className="text-right font-semibold px-3 py-2" title="Lo que tardó el equipo de la moza en subirla al servidor">Moza → servidor</th>
                   <th className="text-right font-semibold px-3 py-2" title="Lo que tardó en bajar del servidor a este equipo">Servidor → acá</th>
                   <th className="text-left font-semibold px-3 py-2" title="En vivo: llegó sola al instante. Revisión: la trajo la revisión de cada pocos segundos. Verificación: la trajo la revisión completa.">Cómo llegó</th>
+                  <th className="text-left font-semibold px-3 py-2" title="Hora en que apareció en esta pantalla">Apareció</th>
+                  <th className="text-right font-semibold px-3 py-2" title="Desde que apareció en pantalla hasta que la cocina tocó Recibido">Cocina lo vio en</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -78,6 +83,10 @@ export function DetalleDemorasCocina({ demoras, onClose }: Props) {
                     <td className={`px-3 py-2 text-right whitespace-nowrap ${color(d.subida)}`}>{segundos(d.subida)}</td>
                     <td className={`px-3 py-2 text-right whitespace-nowrap ${color(d.bajada)}`}>{segundos(d.bajada)}</td>
                     <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{d.via ? vias[d.via] : '—'}</td>
+                    <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{hora(d.llegado_at)}</td>
+                    <td className={`px-3 py-2 text-right whitespace-nowrap ${d.visto === undefined ? 'text-slate-400' : d.visto > 120 ? 'text-red-600 font-bold' : d.visto > 30 ? 'text-amber-600 font-semibold' : 'text-emerald-700'}`}>
+                      {d.visto === undefined ? 'Sin ver' : segundos(d.visto)}
+                    </td>
                   </tr>
                 ))}
               </tbody>
