@@ -85,6 +85,13 @@ export const estadoDeCuenta = (usuario: Pick<Profile, 'id' | 'sueldo'>, gastos: 
  * Cuánto de un gasto sale en efectivo del cajón: lo que se paga en efectivo desde la cuenta Caja del día,
  * se haya elegido el alcance "Caja del día" o la cuenta a mano con alcance "General".
  */
+/**
+ * Ya no se elige "Descontar de": sale de la cuenta de salida. Si el efectivo sale de la Caja del día,
+ * el gasto es del cajón (baja lo esperado del arqueo); si sale de otra cuenta, es general.
+ */
+export const alcanceSegunCuenta = (metodo: Gasto['metodo_pago'], cuentaSalidaId: string, cuentaEfectivoMixtoId?: string): Gasto['alcance'] =>
+  (metodo === 'mixto' ? cuentaEfectivoMixtoId : cuentaSalidaId) === cuentaCajaDiaId ? 'caja_dia' : 'general';
+
 export const efectivoDelCajon = (gasto: Gasto) => {
   if (gasto.metodo_pago === 'mixto') {
     return (gasto.pagos_divididos || [])

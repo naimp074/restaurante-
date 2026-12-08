@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Plus, ReceiptText, Wallet, CalendarDays, Trash2, Pencil, History, X, Check, ArrowLeft, ArrowLeftRight, Landmark, Smartphone, CreditCard, Banknote, Clock } from 'lucide-react';
-import type { AlcanceGasto, CategoriaGasto, CuentaDinero, Gasto, MetodoPago, PageId, Proveedor, TipoCuentaDinero } from '../lib/types';
+import type { CategoriaGasto, CuentaDinero, Gasto, MetodoPago, PageId, Proveedor, TipoCuentaDinero } from '../lib/types';
 import { useAuth } from '../contexts/AuthContext';
 import {
   cuentaBancoId,
@@ -24,7 +24,7 @@ import { cajaAbiertaActual, efectivoGastadoDeLaCaja, recalcularEsperadoEfectivo 
 import { useUsuarios } from '../lib/usuariosStore';
 import { SueldosDelMes } from '../components/Sueldos';
 import { gastosRecuperables } from '../lib/gastosRecuperables';
-import { efectivoDelCajon, nombreUsuario, periodoActual, registrarGasto } from '../lib/sueldos';
+import { alcanceSegunCuenta, efectivoDelCajon, nombreUsuario, periodoActual, registrarGasto } from '../lib/sueldos';
 import { useFichadas } from '../lib/fichadas';
 import { RevisionArqueosCajaGrande } from '../components/RevisionArqueosCajaGrande';
 import { esAjustePorConteo, esCorreccionArqueo } from '../lib/correccionCajaGrande';
@@ -125,7 +125,6 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
   const [tipoConcepto, setTipoConcepto] = useState<TipoConcepto | ''>('');
   const [concepto, setConcepto] = useState('');
   const [categoria, setCategoria] = useState<CategoriaGasto>('extra');
-  const [alcance, setAlcance] = useState<AlcanceGasto>('caja_dia');
   const [metodoPago, setMetodoPago] = useState<MetodoPago>('efectivo');
   const [monto, setMonto] = useState('');
   const [fecha, setFecha] = useState(todayKey());
@@ -232,18 +231,18 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
     setTipoConcepto('');
     setConcepto('');
     setCategoria('extra');
-    setAlcance('caja_dia');
     setMetodoPago('efectivo');
     setMonto('');
     setFecha(todayKey());
     setObservaciones('');
-    setCuentaOrigenId('cuenta-caja-grande');
+    // Con la caja abierta, lo normal es que salga del cajón; si no, de la caja grande.
+    setCuentaOrigenId(cajaHoy ? cuentaCajaDiaId : 'cuenta-caja-grande');
     setProveedorId('');
     setComprobante('');
     setEstado('pagado');
     setVencimiento(todayKey());
     setRecurrente(false);
-    setCuentaEfectivoId('cuenta-caja-grande');
+    setCuentaEfectivoId(cajaHoy ? cuentaCajaDiaId : 'cuenta-caja-grande');
     setCuentaTransferenciaId('cuenta-banco');
     setMontoEfectivo('');
     setMontoTransferencia('');
@@ -267,12 +266,13 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
     setTipoConcepto(tipo);
     setConcepto(tipo === 'Otros' ? gasto.concepto : '');
     setCategoria(gasto.categoria);
-    setAlcance(gasto.alcance);
     setMetodoPago(gasto.metodo_pago);
     setMonto(String(gasto.monto));
     setFecha(gasto.fecha);
     setObservaciones(gasto.observaciones || '');
-    if (gasto.cuenta_origen_id && gasto.cuenta_origen_id !== cuentaCajaDiaId) setCuentaOrigenId(gasto.cuenta_origen_id);
+    // Los gastos viejos con "Descontar de: Caja del día" en efectivo salían del cajón aunque la cuenta dijera otra.
+    if (gasto.alcance === 'caja_dia' && gasto.metodo_pago === 'efectivo') setCuentaOrigenId(cuentaCajaDiaId);
+    else if (gasto.cuenta_origen_id) setCuentaOrigenId(gasto.cuenta_origen_id);
     setProveedorId(gasto.proveedor_id || '');
     setComprobante(gasto.comprobante || '');
     setEstado(gasto.estado || 'pagado');
@@ -282,7 +282,7 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
     const parteTransferencia = gasto.pagos_divididos?.find(parte => parte.metodo_pago === 'transferencia');
     if (parteEfectivo) {
       setMontoEfectivo(String(parteEfectivo.monto));
-      if (parteEfectivo.cuenta_id !== cuentaCajaDiaId) setCuentaEfectivoId(parteEfectivo.cuenta_id);
+      setCuentaEfectivoId(gasto.alcance === 'caja_dia' ? cuentaCajaDiaId : parteEfectivo.cuenta_id);
     }
     if (parteTransferencia) {
       setMontoTransferencia(String(parteTransferencia.monto));
@@ -337,15 +337,16 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
       fecha,
       concepto: conceptoFinal,
       categoria,
-      alcance,
+      // Ya no se elige aparte: si el efectivo sale de la Caja del día, es del cajón; si no, es general.
+      alcance: alcanceSegunCuenta(metodoPago, cuentaOrigenId, cuentaEfectivoId),
       metodo_pago: metodoPago,
       monto: parsedMonto,
       observaciones: observaciones.trim(),
       created_at: original?.created_at ?? new Date().toISOString(),
       creado_por: original ? original.creado_por : user ? `${user.nombre} ${user.apellido}` : undefined,
-      cuenta_origen_id: alcance === 'caja_dia' && metodoPago === 'efectivo' ? cuentaCajaDiaId : cuentaOrigenId,
+      cuenta_origen_id: cuentaOrigenId,
       pagos_divididos: metodoPago === 'mixto' ? [
-        { metodo_pago: 'efectivo', cuenta_id: alcance === 'caja_dia' ? cuentaCajaDiaId : cuentaEfectivoId, monto: efectivoMixto },
+        { metodo_pago: 'efectivo', cuenta_id: cuentaEfectivoId, monto: efectivoMixto },
         { metodo_pago: 'transferencia', cuenta_id: cuentaTransferenciaId, monto: transferenciaMixta },
       ] : undefined,
       proveedor_id: proveedorId || undefined,
@@ -1121,7 +1122,7 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
             <div className="flex items-center justify-between p-6 border-b border-slate-100">
               <div>
                 <h3 className="font-bold text-slate-800">{editandoId ? 'Editar gasto' : 'Nuevo gasto'}</h3>
-                <p className="text-sm text-slate-500">{editandoId ? 'Se devuelve lo descontado antes y se vuelve a descontar con los datos nuevos' : 'El gasto se descontará según el alcance elegido'}</p>
+                <p className="text-sm text-slate-500">{editandoId ? 'Se devuelve lo descontado antes y se vuelve a descontar con los datos nuevos' : 'Sale de la cuenta que elijas en "Cuenta de salida"'}</p>
               </div>
               <button onClick={cerrarForm} className="text-slate-400 hover:text-slate-600">
                 <X size={18} />
@@ -1355,32 +1356,6 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
                   />
                   Gasto recurrente
                 </label>
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1.5">Descontar de</label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    onClick={() => setAlcance('caja_dia')}
-                    className={`p-3 rounded-xl border-2 text-left text-sm transition-all ${
-                      alcance === 'caja_dia'
-                        ? 'bg-amber-50 border-amber-400 text-amber-800'
-                        : 'bg-slate-50 border-slate-100 text-slate-500 hover:border-slate-200'
-                    }`}
-                  >
-                    Caja del día
-                  </button>
-                  <button
-                    onClick={() => setAlcance('general')}
-                    className={`p-3 rounded-xl border-2 text-left text-sm transition-all ${
-                      alcance === 'general'
-                        ? 'bg-amber-50 border-amber-400 text-amber-800'
-                        : 'bg-slate-50 border-slate-100 text-slate-500 hover:border-slate-200'
-                    }`}
-                  >
-                    Total general
-                  </button>
-                </div>
               </div>
 
               <div>
