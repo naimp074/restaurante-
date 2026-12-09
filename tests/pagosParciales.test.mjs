@@ -1,0 +1,178 @@
+import { beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import Module from 'node:module';
+import path from 'node:path';
+import { build } from 'esbuild';
+
+// Cuenta dividida: cada persona paga sus productos; la mesa se cierra con el último pago.
+const compiled = await build({
+  stdin: {
+    contents: `export * from './src/lib/pagosParciales';
+      export { bloqueoItemPagado, corregirItemPendiente, anularItem, cambiarPrecioItem } from './src/lib/cobroComanda';
+      export { resolverConflicto } from './src/lib/sync/conflictos';
+      export { cuentaCajaDiaId, cuentaBancoId } from './src/lib/finance';`,
+    resolveDir: process.cwd(),
+  },
+  bundle: true, platform: 'node', format: 'cjs', write: false, define: { 'import.meta.env': '{}' },
+});
+const mod = new Module(path.resolve('tests/pagosParciales.compiled.cjs'));
+mod.filename = path.resolve('tests/pagosParciales.compiled.cjs');
+mod.paths = Module._nodeModulePaths(process.cwd());
+mod._compile(compiled.outputFiles[0].text, mod.filename);
+const api = mod.exports;
+
+let storage;
+const put = (key, value) => storage.set(`restaurant-${key}`, JSON.stringify(value));
+const get = key => JSON.parse(storage.get(`restaurant-${key}`) || '[]');
+const hoy = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
+const cajera = { id: 'u1', nombre: 'Caro', rol: 'cajero' };
+
+const producto = (id, nombre, receta = []) => ({ id, nombre, precio_venta: 0, receta });
+const item = (id, nombre, cantidad, precio, extra = {}) => ({
+  id, producto_id: id, producto: producto(id, nombre), cantidad, precio_unitario: precio, subtotal: cantidad * precio, estado: 'entregado', ...extra,
+});
+const pedido = () => ({
+  id: 'ped-1', mesa_id: 'mesa-5', mesa: { id: 'mesa-5', numero: 5 }, estado: 'entregado', cantidad_personas: 3,
+  descuento: 0, recargo: 0, subtotal: 34000, total: 34000, historial: [],
+  items: [item('light', 'Light', 1, 8000), item('avocado', 'Avocado', 1, 10000), item('coca', 'Coca-Cola', 2, 4000), item('pizza', 'Pizza', 1, 8000)],
+});
+const pedidoGuardado = () => get('demo-pedidos').find(p => p.id === 'ped-1');
+const caja = () => get('cajas-diarias')[0];
+const saldo = id => get('cuentas-dinero').find(c => c.id === id).saldo;
+const stockCoca = () => get('demo-ingredientes').find(i => i.id === 'ing-coca').stock_actual;
+
+const cobrar = (persona, seleccion, metodo_pago = 'efectivo', extra = {}) => api.registrarPagoParcial({
+  pedidoId: 'ped-1', persona, seleccion, metodo_pago, descuento: 0, recargo: 0, cajaId: 'caja-1', actor: cajera, ...extra,
+});
+
+beforeEach(() => {
+  storage = new Map();
+  globalThis.window = Object.assign(new EventTarget(), { localStorage: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: key => storage.delete(key),
+  } });
+  put('demo-pedidos', [pedido()]);
+  put('pagos', []);
+  put('cajas-diarias', [{ id: 'caja-1', fecha: hoy, estado: 'abierta', monto_inicial: 0, efectivo: 0, tarjeta: 0, transferencia: 0, total_ventas: 0, monto_esperado_efectivo: 0, opened_at: new Date(Date.now() - 3600_000).toISOString() }]);
+  put('cuentas-dinero', [
+    { id: api.cuentaCajaDiaId, nombre: 'Caja del día', tipo: 'efectivo', saldo: 0, saldo_fecha: hoy, activa: true },
+    { id: api.cuentaBancoId, nombre: 'Banco', tipo: 'banco', saldo: 0, activa: true },
+  ]);
+  put('mesas', [{ id: 'mesa-5', numero: 5, estado: 'ocupada' }]);
+  put('demo-ingredientes', [{ id: 'ing-coca', nombre: 'Coca-Cola 500', unidad_medida: 'unidad', stock_actual: 10, stock_minimo: 2, costo_por_unidad: 1000, activo: true }]);
+  put('productos', [producto('coca', 'Coca-Cola', [{ id: 'r1', producto_id: 'coca', tipo: 'stock', ingrediente_id: 'ing-coca', cantidad: 1, unidad_medida: 'unidad', costo_calculado: 1000 }])]);
+});
+
+test('Pablo paga lo suyo: la mesa sigue abierta con lo que falta y la plata ya entró a la caja', () => {
+  const { pago, cerrado } = cobrar('Pablo', [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 1 }]);
+  assert.equal(cerrado, false);
+  assert.equal(pago.total_cobrado, 14000);
+  assert.equal(pago.monto_efectivo, 14000);
+  assert.deepEqual(pago.parcial.items, [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 1 }]);
+  // El ticket de Pablo lleva solo lo suyo.
+  assert.deepEqual(pago.pedido.items.map(i => [i.id, i.cantidad, i.subtotal]), [['avocado', 1, 10000], ['coca', 1, 4000]]);
+  const p = pedidoGuardado();
+  assert.equal(p.estado, 'entregado');
+  assert.equal(api.totalPorPagar(p), 20000);
+  assert.equal(api.unidadesPagadas(p, 'coca'), 1);
+  assert.equal(p.historial.at(-1).tipo, 'pago_parcial');
+  assert.equal(caja().efectivo, 14000);
+  assert.equal(caja().total_ventas, 14000);
+  assert.equal(saldo(api.cuentaCajaDiaId), 14000);
+  // El stock se descuenta recién al cerrar la mesa.
+  assert.equal(stockCoca(), 10);
+});
+
+test('con el último pago la mesa se cierra, se libera y el stock se descuenta una sola vez', () => {
+  cobrar('Pablo', [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 1 }]);
+  cobrar('Ana', [{ item_id: 'light', cantidad: 1 }], 'debito', { descuento: 800 });
+  const { cerrado, pedido: final } = cobrar('Lu', [{ item_id: 'coca', cantidad: 1 }, { item_id: 'pizza', cantidad: 1 }], 'transferencia');
+  assert.equal(cerrado, true);
+  assert.equal(final.estado, 'cobrado');
+  assert.ok(final.hora_cierre);
+  // El total de la comanda es lo que se cobró entre todos.
+  assert.equal(final.descuento, 800);
+  assert.equal(final.total, 34000 - 800);
+  assert.equal(get('pagos').length, 3);
+  assert.equal(caja().total_ventas, 33200);
+  assert.equal(caja().efectivo, 14000);
+  assert.equal(caja().tarjeta, 7200);
+  assert.equal(caja().transferencia, 12000);
+  assert.equal(stockCoca(), 8);
+  assert.equal(get('mesas')[0].estado, 'libre');
+});
+
+test('no deja cobrar dos veces el mismo producto ni más unidades de las que quedan', () => {
+  cobrar('Pablo', [{ item_id: 'coca', cantidad: 1 }]);
+  assert.throws(() => cobrar('Ana', [{ item_id: 'coca', cantidad: 2 }]), /quedan 1 sin pagar/);
+  assert.throws(() => cobrar('Ana', []), /al menos un producto/);
+  assert.throws(() => cobrar('Ana', [{ item_id: 'light', cantidad: 1 }], 'efectivo', { descuento: 9000 }), /descuento no puede ser mayor/);
+  assert.throws(() => cobrar('Ana', [{ item_id: 'light', cantidad: 1 }], 'efectivo', { efectivo_recibido: 5000 }), /no alcanza/);
+  // Si algo falla, no queda nada a medias.
+  assert.equal(get('pagos').length, 1);
+  assert.equal(caja().efectivo, 4000);
+});
+
+test('pago mixto de una parte: el reparto tiene que sumar lo que paga', () => {
+  assert.throws(() => cobrar('Ana', [{ item_id: 'avocado', cantidad: 1 }], 'mixto', { reparto: { efectivo: 5000, debito: 4000 } }), /suma/);
+  const { pago } = cobrar('Ana', [{ item_id: 'avocado', cantidad: 1 }], 'mixto', { reparto: { efectivo: 6000, debito: 4000 } });
+  assert.equal(pago.monto_efectivo, 6000);
+  assert.equal(pago.monto_debito, 4000);
+  assert.equal(caja().efectivo, 6000);
+  assert.equal(caja().tarjeta, 4000);
+});
+
+test('un producto ya pagado no se puede corregir, anular ni cambiar de precio', () => {
+  cobrar('Pablo', [{ item_id: 'coca', cantidad: 1 }]);
+  const p = pedidoGuardado();
+  assert.match(api.bloqueoItemPagado(p, 'coca'), /ya lo pagó alguien/);
+  assert.equal(api.bloqueoItemPagado(p, 'light'), null);
+  assert.throws(() => api.anularItem(p, 'coca', 'se cayó', { ...cajera, rol: 'admin' }), /ya lo pagó alguien/);
+  assert.throws(() => api.cambiarPrecioItem(p, 'coca', 5000, 'otra', cajera), /ya lo pagó alguien/);
+});
+
+test('anular un pago parcial devuelve la plata y deja esos productos otra vez sin pagar', () => {
+  const { pago } = cobrar('Pablo', [{ item_id: 'avocado', cantidad: 1 }]);
+  assert.throws(() => api.anularPagoParcial(pago, cajera, '  '), /por qué/);
+  api.anularPagoParcial(pago, cajera, 'se equivocó de persona');
+  const p = pedidoGuardado();
+  assert.equal(api.unidadesPagadas(p, 'avocado'), 0);
+  assert.equal(api.totalPorPagar(p), 34000);
+  assert.equal(get('pagos').length, 0);
+  assert.equal(caja().efectivo, 0);
+  assert.equal(caja().total_ventas, 0);
+  assert.equal(saldo(api.cuentaCajaDiaId), 0);
+  assert.equal(p.historial.at(-1).tipo, 'pago_parcial_anulado');
+});
+
+test('anular el pago que cerró la mesa la vuelve a abrir y devuelve el stock', () => {
+  cobrar('Pablo', [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 2 }]);
+  const { pago, cerrado } = cobrar('Ana', [{ item_id: 'light', cantidad: 1 }, { item_id: 'pizza', cantidad: 1 }]);
+  assert.equal(cerrado, true);
+  assert.equal(stockCoca(), 8);
+  api.anularPagoParcial(pago, cajera, 'pagó con otra tarjeta');
+  const p = pedidoGuardado();
+  assert.equal(p.estado, 'entregado');
+  assert.equal(p.hora_cierre, undefined);
+  assert.equal(p.total, 34000);
+  assert.equal(api.totalPorPagar(p), 16000);
+  assert.equal(stockCoca(), 10);
+  assert.equal(get('mesas')[0].estado, 'ocupada');
+});
+
+test('dos cajeros cobran partes de la misma mesa en dos equipos: al juntar no se pierde ningún pago', () => {
+  const base = { ...pedido(), pagos_parciales: [] };
+  const parcial = (id, persona, item_id) => ({ pago_id: id, persona, items: [{ item_id, cantidad: 1 }], subtotal: 1, descuento: 0, recargo: 0, total: 1, metodo_pago: 'efectivo', at: '' });
+  const local = { ...base, pagos_parciales: [parcial('pago-a', 'Pablo', 'avocado')] };
+  const remoto = { ...base, pagos_parciales: [parcial('pago-b', 'Ana', 'light')] };
+  for (const [l, r] of [[local, remoto], [remoto, local]]) {
+    const { valor } = api.resolverConflicto('restaurant-demo-pedidos', l, r, base);
+    assert.deepEqual(valor.pagos_parciales.map(p => p.pago_id).sort(), ['pago-a', 'pago-b']);
+  }
+  // Uno anulado en un equipo no vuelve a aparecer.
+  const conAmbos = { ...base, pagos_parciales: [parcial('pago-a', 'Pablo', 'avocado'), parcial('pago-b', 'Ana', 'light')] };
+  const anulado = { ...conAmbos, pagos_parciales: [parcial('pago-b', 'Ana', 'light')] };
+  const { valor } = api.resolverConflicto('restaurant-demo-pedidos', anulado, { ...conAmbos, mesa: { numero: 6 } }, conAmbos);
+  assert.deepEqual(valor.pagos_parciales.map(p => p.pago_id), ['pago-b']);
+});

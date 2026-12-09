@@ -18,7 +18,7 @@ import { esDeSalon } from '../lib/pedidosCanal';
 import RelojItem from '../components/RelojItem';
 import { tomarMesaAAbrir } from '../lib/mesaAAbrir';
 import {
-  anularItem, bloqueoEdicion, cambiarDeMesa, cambiarPrecioItem, cancelarSolicitud, corregirItemPendiente, enviarACocina, estadoCobro,
+  anularItem, bloqueoEdicion, bloqueoItemPagado, cambiarDeMesa, cambiarPrecioItem, cancelarSolicitud, corregirItemPendiente, enviarACocina, estadoCobro,
   estadoCobroConfig, itemSinEnviar, itemsSinEnviar, liberarComandaVacia, nombreMedio, seReabrioSinAnular, unirComandas, nuevaSolicitud, puedeAnularItems, puedeCambiarPrecio, type Actor,
 } from '../lib/cobroComanda';
 import SolicitarCobro from '../components/SolicitarCobro';
@@ -53,6 +53,8 @@ const textoEvento: Record<TipoEventoComanda, string> = {
   cobro_rechazado: 'Caja devolvió el cobro',
   pagada: 'Caja registró el pago',
   pago_anulado: 'Caja anuló el cobro',
+  pago_parcial: 'Pagó una parte',
+  pago_parcial_anulado: 'Se anuló un pago de una parte',
   mesa_cambiada: 'Cambió de mesa',
   comanda_liberada: 'Liberó la mesa',
   comandas_unidas: 'Unió comandas',
@@ -183,6 +185,8 @@ export default function Pedidos() {
   const updateItemQty = (item: PedidoItem, qty: number) => {
     if (!selectedPedido) return;
     if (bloqueo) { setPedidoError(bloqueo); return; }
+    const pagado = bloqueoItemPagado(selectedPedido, item.id);
+    if (pagado) { setPedidoError(pagado); return; }
     if (!itemSinEnviar(item, selectedPedido)) {
       // Ya está en cocina sin empezar: sumar va como renglón nuevo; restar o sacar queda anotado.
       if (qty > item.cantidad) {
@@ -213,6 +217,8 @@ export default function Pedidos() {
   const corregirItem = (item: PedidoItem, producto: Producto, opciones: OpcionElegida[], observaciones: string) => {
     if (!selectedPedido) return;
     if (bloqueo) { setPedidoError(bloqueo); return; }
+    const pagado = bloqueoItemPagado(selectedPedido, item.id);
+    if (pagado) { setPedidoError(pagado); return; }
     const precio = precioConOpciones(producto.precio_venta, opciones);
     if (!itemSinEnviar(item, selectedPedido)) {
       try {

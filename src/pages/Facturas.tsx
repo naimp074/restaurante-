@@ -21,6 +21,7 @@ import { loadProductos } from '../lib/productosStore';
 import { anularTicket, cobroEnCurso, nombreMedio, rechazarSolicitud, type Actor } from '../lib/cobroComanda';
 import { etiquetaPedido } from '../lib/pedidosCanal';
 import { anularCobroRegistrado, aplicarEnComanda, marcarTicketSinArca } from '../lib/ticketsCaja';
+import { anularPagoParcial } from '../lib/pagosParciales';
 import PedirMotivo from '../components/PedirMotivo';
 import type { Pago, Pedido } from '../lib/types';
 
@@ -199,8 +200,14 @@ export default function Facturas() {
         const pago = loadPagos().find(p => p.id === accion.pagoId);
         if (!pago) throw new Error('Ese cobro ya no está.');
         await resolverFiscal(pago);
-        anularCobroRegistrado(pago, actor, motivo);
-        setAviso('Cobro cancelado. Volvió el stock y la comanda quedó en caja para cobrarla de otra forma.');
+        if (pago.parcial) {
+          // Pago de una parte de una cuenta dividida: solo se anula esa parte.
+          anularPagoParcial(pago, actor, motivo);
+          setAviso(`Pago de ${pago.parcial.persona} anulado. Sus productos quedaron sin pagar en la comanda.`);
+        } else {
+          anularCobroRegistrado(pago, actor, motivo);
+          setAviso('Cobro cancelado. Volvió el stock y la comanda quedó en caja para cobrarla de otra forma.');
+        }
         await cargar();
       }
       setAccion(null);

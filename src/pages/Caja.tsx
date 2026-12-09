@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { guardarClienteCuenta, pasarPedidoACuenta, saldoCliente, useCuentaCorriente, mediosCobroCuenta } from '../lib/cuentaCorrienteStore';
 import type { ClienteCuenta, MedioCobroCuenta } from '../lib/cuentaCorrienteStore';
-import { CreditCard, Check, X, Printer, Lock, Unlock, CalendarDays, Search, Plus, User, FileText, RefreshCw, BellRing, Undo2, AlertTriangle } from 'lucide-react';
+import { CreditCard, Check, X, Printer, Lock, Unlock, CalendarDays, Search, Plus, User, FileText, RefreshCw, BellRing, Undo2, AlertTriangle, Users } from 'lucide-react';
 import type { CajaDiaria, Pedido, MetodoPago, Pago, TipoComprobante } from '../lib/types';
 import { useAuth } from '../contexts/AuthContext';
 import {
@@ -23,6 +23,8 @@ import { useStore, withStoreTransaction, writeStore } from '../lib/storeSync';
 import { calcularAjusteLista, useListasPrecios } from '../lib/listasPreciosStore';
 import { loadCajasDiarias, saveCajasDiarias, useCajas } from '../lib/cajaStore';
 import { loadPagos, savePagos, usePagos } from '../lib/pagosStore';
+import { anularPagoParcial, tienePagosParciales, totalPorPagar } from '../lib/pagosParciales';
+import { DividirCuenta } from '../components/DividirCuenta';
 import { sincronizarEstadoMesa } from '../lib/mesasStore';
 import { tomarPedidoACobrar } from '../lib/mesaAAbrir';
 import { descuentaStock } from '../lib/costosReceta';
@@ -164,6 +166,10 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
     () => loadDemoPedidos().filter(p => p.estado !== 'cobrado' && p.estado !== 'cuenta_corriente' && p.estado !== 'cancelado')
   );
   const [selectedPedido, setSelectedPedido] = useState<Pedido | null>(null);
+  /** Cuenta dividida: cada persona paga sus productos (ver DividirCuenta). */
+  const [dividiendo, setDividiendo] = useState(false);
+  const idSeleccionado = selectedPedido?.id;
+  useEffect(() => { setDividiendo(false); }, [idSeleccionado]);
   const [metodoPago, setMetodoPago] = useState<MetodoPago>('efectivo');
   const [descuento, setDescuento] = useState(0);
   /** Lo que se está escribiendo en "Descuento %" (null: se muestra el % que corresponde a los pesos). */
@@ -227,6 +233,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
   const [avisoSolicitud, setAvisoSolicitud] = useState('');
   // Lo que dice el ticket impreso: mientras exista, el cobro tiene que ser exactamente eso.
   const fijado = selectedPedido ? importeFijado(selectedPedido) : null;
+  const modoDividir = Boolean(selectedPedido && (dividiendo || tienePagosParciales(selectedPedido)));
 
   useEffect(() => {
     if (modoDemo) return;
@@ -866,6 +873,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
     if (!selectedPedido || !cajaAbierta) return;
     const actual = loadDemoPedidos().find(p => p.id === selectedPedido.id);
     if (!actual || ['cobrado', 'cuenta_corriente', 'cancelado'].includes(actual.estado)) { setPagoError('La comanda ya está cerrada.'); return; }
+    if (tienePagosParciales(actual)) { setSelectedPedido(actual); setPagoError('Esta mesa tiene la cuenta dividida: cobrá lo que falta en "Dividir cuenta".'); return; }
     if (JSON.stringify(actual) !== JSON.stringify(selectedPedido)) { setSelectedPedido(actual); setPagoError('La comanda cambió. Revisá los importes antes de cobrar.'); return; }
     if (!loadCajasDiarias().some(caja => caja.id === cajaAbierta.id && caja.estado === 'abierta')) { setPagoError('La caja ya está cerrada.'); return; }
     if (!(actual.items || []).some(item => item.estado !== 'cancelado')) { setPagoError('La comanda no tiene productos para cobrar.'); return; }
@@ -1101,6 +1109,22 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
     if (!await anularFactura()) return;
     setFactura(null);
     setFacturaError('');
+    if (lastPago?.parcial) {
+      // Parte de una cuenta dividida: se anula solo ese pago y sus productos vuelven a quedar sin pagar.
+      try {
+        const restaurado = anularPagoParcial(lastPago, actor, 'Cancelado al cobrar');
+        setSelectedPedido(restaurado);
+        setPedidos(prev => prev.some(p => p.id === restaurado.id) ? prev.map(p => (p.id === restaurado.id ? restaurado : p)) : [restaurado, ...prev]);
+        setCuentasDinero(loadCuentasDinero());
+        setMovimientosFinancieros(loadMovimientosFinancieros());
+      } catch (e) {
+        setTicketError(e instanceof Error ? e.message : 'No se pudo cancelar el pago.');
+        return;
+      }
+      setLastPago(null);
+      setShowTicket(false);
+      return;
+    }
     if (lastPago?.pedido) {
       const breakdown = getPagoBreakdown(lastPago);
       registrarCobroEnCuentas(lastPago, breakdown, -1);
@@ -1136,6 +1160,33 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
 
     setLastPago(null);
     setShowTicket(false);
+  };
+
+  /** Se cobró la parte de una persona: se muestra su ticket o factura; si era lo último, la mesa se cerró. */
+  const alCobrarParte = (pago: Pago, pedido: Pedido, cerrado: boolean) => {
+    setLastPago(pago);
+    setReceptor(receptorDesdeCliente(null, ''));
+    setFactura(null);
+    setFacturaError('');
+    setTicketError('');
+    setShowTicket(true);
+    setCuentasDinero(loadCuentasDinero());
+    setMovimientosFinancieros(loadMovimientosFinancieros());
+    if (cerrado) {
+      setSelectedPedido(null);
+      setDividiendo(false);
+      setPedidos(prev => prev.filter(p => p.id !== pedido.id));
+    } else {
+      setSelectedPedido(pedido);
+      setPedidos(prev => prev.map(p => (p.id === pedido.id ? pedido : p)));
+    }
+  };
+
+  const alAnularParte = (pedido: Pedido) => {
+    setSelectedPedido(pedido);
+    setPedidos(prev => prev.some(p => p.id === pedido.id) ? prev.map(p => (p.id === pedido.id ? pedido : p)) : [pedido, ...prev]);
+    setCuentasDinero(loadCuentasDinero());
+    setMovimientosFinancieros(loadMovimientosFinancieros());
   };
 
   const renderApartadosCaja = () => (
@@ -1651,8 +1702,12 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                   {cobroEnCurso(pedido) && pedido.solicitud_cobro && ` · ${nombreMedio(pedido.solicitud_cobro.metodo_pago)} · ${new Date(pedido.solicitud_cobro.solicitada_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}`}
                 </div>
                 <div className="flex justify-between mt-1">
-                  <span className="text-xs text-slate-400">{pedido.items?.length} items</span>
-                  <span className="text-sm font-bold text-slate-800">${pedido.total.toLocaleString()}</span>
+                  <span className="text-xs text-slate-400">
+                    {tienePagosParciales(pedido) ? `Cuenta dividida · ${pedido.pagos_parciales?.length} pagaron` : `${pedido.items?.length} items`}
+                  </span>
+                  {tienePagosParciales(pedido)
+                    ? <span className="text-sm font-bold text-amber-700">Falta ${totalPorPagar(pedido).toLocaleString('es-AR')}</span>
+                    : <span className="text-sm font-bold text-slate-800">${pedido.total.toLocaleString()}</span>}
                 </div>
               </button>
             ))}
@@ -1671,7 +1726,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
               {pagosRegistrados.slice(0, 5).map(pago => (
                 <div key={pago.id} className="p-3">
                   <div className="flex justify-between items-center">
-                    <span className="text-sm font-medium text-slate-700">{getMesaLabel(pago.pedido)}</span>
+                    <span className="text-sm font-medium text-slate-700">{getMesaLabel(pago.pedido)}{pago.parcial ? ` · ${pago.parcial.persona}` : ''}</span>
                     <span className="text-sm font-bold text-emerald-600">${pago.total_cobrado.toLocaleString()}</span>
                   </div>
                   <div className="flex justify-between mt-0.5">
@@ -1781,6 +1836,19 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                   </div>
                 );
               })()}
+              {modoDividir && selectedPedido ? (
+                <DividirCuenta
+                  pedido={selectedPedido}
+                  pagos={pagosRegistrados}
+                  listasPrecios={listasPrecios}
+                  cajaId={cajaAbierta?.id}
+                  cajeroId={user?.id}
+                  actor={actor}
+                  onCobrado={alCobrarParte}
+                  onAnulado={alAnularParte}
+                  onSalir={() => setDividiendo(false)}
+                />
+              ) : (<>
               <div className="space-y-2 mb-6">
                 <h4 className="text-sm font-semibold text-slate-700 mb-3">Detalle del pedido</h4>
                 {getActiveItems(selectedPedido).map(item => (
@@ -2136,9 +2204,20 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                 )}
                 {pagoError && <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-xl text-sm font-medium text-red-700">{pagoError}</div>}
               </div>
+              </>)}
             </div>
 
+            {!modoDividir && (
             <div className="p-6 border-t border-slate-100">
+              {!aCuenta && !fijado && cajaAbierta && (
+                <button
+                  type="button"
+                  onClick={() => { setDividiendo(true); setPagoError(''); }}
+                  className="w-full mb-3 border border-slate-300 hover:border-slate-400 hover:bg-slate-50 text-slate-700 font-semibold py-2.5 rounded-xl flex items-center justify-center gap-2 text-sm"
+                >
+                  <Users size={16} />Dividir cuenta (cada uno paga lo suyo)
+                </button>
+              )}
               <button
                 onClick={aCuenta ? procesarCuenta : procesarPago}
                 disabled={guardandoCuenta}
@@ -2148,6 +2227,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                 {guardandoCuenta ? 'Guardando…' : aCuenta ? 'Confirmar consumo a cuenta' : cobroEnCurso(selectedPedido) ? `Confirmar pago recibido $${calcTotal().toLocaleString()}` : `Cobrar ${calcTotal().toLocaleString()}`}
               </button>
             </div>
+            )}
           </div>
         ) : (
           <div className="bg-white rounded-2xl border border-slate-200 h-full flex items-center justify-center text-slate-400">
@@ -2311,8 +2391,17 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
               <div className="w-16 h-16 bg-emerald-100 rounded-full flex items-center justify-center mx-auto mb-3">
                 <Check size={28} className="text-emerald-600" />
               </div>
-              <h3 className="text-xl font-bold text-slate-800">Pago registrado</h3>
+              <h3 className="text-xl font-bold text-slate-800">{lastPago.parcial ? `Pagó ${lastPago.parcial.persona}` : 'Pago registrado'}</h3>
               <p className="text-slate-500 text-sm mt-1">{getMesaLabel(lastPago.pedido)}</p>
+              {lastPago.parcial && (() => {
+                const comanda = loadDemoPedidos().find(p => p.id === lastPago.pedido_id);
+                const falta = comanda && comanda.estado !== 'cobrado' ? totalPorPagar(comanda) : 0;
+                return (
+                  <p className={`mt-2 text-sm font-semibold ${falta > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                    {falta > 0 ? `Falta cobrar ${formatMoney(falta)} de la mesa` : 'Con este pago se completó la mesa'}
+                  </p>
+                );
+              })()}
             </div>
 
             <div className="p-6 space-y-2 border-b border-dashed border-slate-200">
@@ -2446,7 +2535,9 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                 disabled={emitiendo}
                 className="w-full py-2 text-xs font-medium text-red-600 hover:text-red-700 hover:underline disabled:opacity-60"
               >
-                {factura && factura.estado !== 'rechazado' ? 'Anular con nota de crédito y devolver el stock' : 'Anular cobro y devolver el stock'}
+                {lastPago.parcial
+                  ? (factura && factura.estado !== 'rechazado' ? `Anular con nota de crédito el pago de ${lastPago.parcial.persona}` : `Anular el pago de ${lastPago.parcial.persona}`)
+                  : factura && factura.estado !== 'rechazado' ? 'Anular con nota de crédito y devolver el stock' : 'Anular cobro y devolver el stock'}
               </button>
             </div>
           </div>

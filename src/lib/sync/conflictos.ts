@@ -119,6 +119,26 @@ const conTotales = (pedido: Registro) => {
   return { ...pedido, subtotal, total: redondear(subtotal - (Number(pedido.descuento) || 0) + (Number(pedido.recargo) || 0)) };
 };
 
+/**
+ * Cuenta dividida: los pagos de cada persona se juntan de los dos equipos (dos cajeros cobrando partes
+ * de la misma mesa a la vez). Uno que estaba antes y falta de un lado es porque se anuló.
+ */
+const fusionarPagosParciales = (local: unknown, remoto: unknown, base: unknown) => {
+  const lista = (valor: unknown) => (Array.isArray(valor) ? valor.filter(esRegistro) : []);
+  const ids = (valor: unknown) => new Set(lista(valor).map(p => String(p.pago_id)));
+  const enBase = ids(base);
+  const enLocal = ids(local);
+  const enRemoto = ids(remoto);
+  const vistos = new Set<string>();
+  return [...lista(remoto), ...lista(local)].filter(pago => {
+    const id = String(pago.pago_id);
+    if (vistos.has(id)) return false;
+    vistos.add(id);
+    const quedan = enLocal.has(id) && enRemoto.has(id);
+    return quedan || !enBase.has(id);
+  });
+};
+
 const resolverPedido = (local: unknown, remoto: unknown, base: unknown): Resolucion => {
   if (!esRegistro(remoto)) return { valor: remoto };
   if (!esRegistro(local)) return { valor: remoto };
@@ -139,6 +159,9 @@ const resolverPedido = (local: unknown, remoto: unknown, base: unknown): Resoluc
   const fusion = fusionarCampos(local, remoto, b, []);
   fusion.items = fusionarItems(local.items, remoto.items, b ? b.items : undefined);
   fusion.historial = fusionarHistorial(local.historial, remoto.historial);
+  if (local.pagos_parciales || remoto.pagos_parciales) {
+    fusion.pagos_parciales = fusionarPagosParciales(local.pagos_parciales, remoto.pagos_parciales, esRegistro(base) ? base.pagos_parciales : undefined);
+  }
   // Si un equipo marcó "entregado" y el otro mandó un agregado, cocina tiene que seguir viéndola.
   fusion.estado = estadoSegunCocina(fusion as unknown as Pedido);
   return { valor: conTotales(fusion), aviso: `${nombre} se cambió en dos equipos a la vez; se juntaron los productos de los dos` };

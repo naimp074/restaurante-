@@ -1,0 +1,335 @@
+import type { MetodoPago, Pago, PagoParcialComanda, Pedido, PedidoItem, RepartoMixto, UnidadesPagadas } from './types';
+import { conEvento, conTotales, marcarPagada, type Actor } from './cobroComanda';
+import { loadDemoPedidos, saveDemoPedidos } from './demoStore';
+import { loadPagos, savePagos } from './pagosStore';
+import { loadCajasDiarias, saveCajasDiarias } from './cajaStore';
+import { cuentaBancoId, cuentaCajaDiaId, registrarEntradaCuenta, registrarSalidaCuenta } from './finance';
+import { descontarStockPorVenta, reponerStockPorVenta } from './ventasStock';
+import { sincronizarEstadoMesa } from './mesasStore';
+import { etiquetaPedido } from './pedidosCanal';
+import { dayKey } from './fechas';
+import { nuevoId } from './ids';
+import { withStoreTransaction } from './storeSync';
+
+/*
+ * Cuenta dividida: cada persona paga los productos que eligió, con su medio de pago, su descuento y
+ * (si la cajera quiere) su propia factura. Cada parte es un cobro (Pago) propio: entra a la caja en el momento.
+ * La mesa sigue abierta con lo que falta; con el último pago se cierra, se libera y se descuenta el stock
+ * (una sola vez, como en un cobro común). Se divide por unidades: de 2 Coca-Cola, cada uno puede pagar una.
+ */
+
+const redondear = (n: number) => Math.round(n * 100) / 100;
+const pesos = (n: number) => `$${n.toLocaleString('es-AR', { maximumFractionDigits: 2 })}`;
+
+const nombresMetodo: Record<MetodoPago, string> = {
+  efectivo: 'Efectivo',
+  transferencia: 'Transferencia',
+  tarjeta: 'Tarjeta',
+  debito: 'Débito',
+  credito: 'Crédito',
+  mercado_pago: 'Mercado Pago',
+  mixto: 'Pago mixto',
+};
+
+const activo = (item: PedidoItem) => item.estado !== 'cancelado';
+const cerrada = (pedido: Pedido) => pedido.estado === 'cobrado' || pedido.estado === 'cuenta_corriente' || pedido.estado === 'cancelado';
+
+export const tienePagosParciales = (pedido: Pedido) => (pedido.pagos_parciales || []).length > 0;
+
+/** Cuántas unidades de ese producto ya pagó alguien. */
+export const unidadesPagadas = (pedido: Pedido, itemId: string) =>
+  (pedido.pagos_parciales || []).reduce(
+    (suma, parcial) => suma + parcial.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0),
+    0,
+  );
+
+/** Precio de una unidad (con sus opciones), tal como está en la comanda. */
+export const precioUnidad = (item: PedidoItem) => (item.cantidad > 0 ? item.subtotal / item.cantidad : 0);
+
+/** Los productos con unidades que todavía nadie pagó. */
+export const itemsPorPagar = (pedido: Pedido) =>
+  (pedido.items || [])
+    .filter(activo)
+    .map(item => ({ item, libres: item.cantidad - unidadesPagadas(pedido, item.id) }))
+    .filter(fila => fila.libres > 0);
+
+/** Lo que falta cobrar de la mesa (sin descuentos de las partes que faltan). */
+export const totalPorPagar = (pedido: Pedido) =>
+  redondear(itemsPorPagar(pedido).reduce((suma, { item, libres }) => suma + libres * precioUnidad(item), 0));
+
+/** Lo que ya se cobró de la mesa. */
+export const totalPagadoParcial = (pedido: Pedido) =>
+  redondear((pedido.pagos_parciales || []).reduce((suma, parcial) => suma + parcial.total, 0));
+
+/** Si un producto ya tiene unidades pagadas: no se puede corregir ni anular. */
+export const itemConPagos = (pedido: Pedido, itemId: string) => unidadesPagadas(pedido, itemId) > 0;
+
+/** Lo que suman esas unidades. */
+export const subtotalSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]) =>
+  redondear(seleccion.reduce((suma, sel) => {
+    const item = (pedido.items || []).find(i => i.id === sel.item_id);
+    return suma + (item ? sel.cantidad * precioUnidad(item) : 0);
+  }, 0));
+
+/**
+ * La comanda con solo los productos de esa persona: para el ticket, la factura y la lista de precios.
+ */
+export const pedidoDeSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]): Pedido => {
+  const items = seleccion
+    .filter(sel => sel.cantidad > 0)
+    .map(sel => {
+      const item = (pedido.items || []).find(i => i.id === sel.item_id);
+      return item ? { ...item, cantidad: sel.cantidad, subtotal: redondear(sel.cantidad * precioUnidad(item)) } : null;
+    })
+    .filter((item): item is PedidoItem => Boolean(item));
+  const subtotal = redondear(items.reduce((suma, item) => suma + item.subtotal, 0));
+  return { ...pedido, items, subtotal, descuento: 0, recargo: 0, total: subtotal };
+};
+
+/** Que lo elegido exista, sea de unidades enteras y no esté pagado por otro. */
+export const validarSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]) => {
+  const elegidas = seleccion.filter(sel => sel.cantidad > 0);
+  if (!elegidas.length) throw new Error('Elegí al menos un producto para esta persona.');
+  elegidas.forEach(sel => {
+    const item = (pedido.items || []).find(i => i.id === sel.item_id && activo(i));
+    if (!item) throw new Error('Uno de los productos ya no está en la comanda.');
+    if (!Number.isInteger(sel.cantidad)) throw new Error('Se divide por unidades enteras.');
+    const libres = item.cantidad - unidadesPagadas(pedido, item.id);
+    if (sel.cantidad > libres) {
+      throw new Error(`${item.producto?.nombre || 'Un producto'}: quedan ${libres} sin pagar y elegiste ${sel.cantidad}.`);
+    }
+  });
+};
+
+export type DatosPagoParcial = {
+  pedidoId: string;
+  persona: string;
+  seleccion: UnidadesPagadas[];
+  metodo_pago: MetodoPago;
+  /** Para pago mixto: cuánto va por cada medio (tiene que sumar el total). */
+  reparto?: Partial<RepartoMixto>;
+  descuento: number;
+  recargo: number;
+  lista_precio?: { id: string; nombre: string };
+  /** Efectivo que entregó, para el vuelto (opcional). */
+  efectivo_recibido?: number;
+  comprador_nombre?: string;
+  cajaId: string;
+  cajero_id?: string;
+  actor: Actor;
+  at?: string;
+};
+
+/** Cuánto entra por cada medio. Mercado Pago entra al banco como una transferencia. */
+const montosPorMedio = (metodo: MetodoPago, total: number, reparto?: Partial<RepartoMixto>) => {
+  if (metodo === 'mixto') {
+    const r = { efectivo: reparto?.efectivo || 0, transferencia: reparto?.transferencia || 0, debito: reparto?.debito || 0, credito: reparto?.credito || 0 };
+    if (Object.values(r).some(v => !Number.isFinite(v) || v < 0)) throw new Error('Revisá el reparto: no puede tener importes negativos.');
+    const suma = r.efectivo + r.transferencia + r.debito + r.credito;
+    if (Math.abs(suma - total) > 0.009) throw new Error(`El reparto suma ${pesos(suma)} y esta parte es de ${pesos(total)}.`);
+    if (Object.values(r).filter(v => v > 0).length < 2) throw new Error('El pago mixto tiene que tener por lo menos dos medios.');
+    return { monto_efectivo: r.efectivo, monto_transferencia: r.transferencia, monto_tarjeta: 0, monto_debito: r.debito, monto_credito: r.credito };
+  }
+  return {
+    monto_efectivo: metodo === 'efectivo' ? total : 0,
+    monto_transferencia: metodo === 'transferencia' || metodo === 'mercado_pago' ? total : 0,
+    monto_tarjeta: metodo === 'tarjeta' ? total : 0,
+    monto_debito: metodo === 'debito' ? total : 0,
+    monto_credito: metodo === 'credito' ? total : 0,
+  };
+};
+
+const desglose = (pago: Pago) => ({
+  efectivo: pago.monto_efectivo || 0,
+  transferencia: pago.monto_transferencia || 0,
+  tarjeta: (pago.monto_tarjeta || 0) + (pago.monto_debito || 0) + (pago.monto_credito || 0),
+});
+
+const partesEnCuentas = (pago: Pago) => {
+  const d = desglose(pago);
+  return [
+    { cuenta_id: cuentaCajaDiaId, monto: d.efectivo, detalle: 'efectivo' },
+    { cuenta_id: cuentaBancoId, monto: d.transferencia, detalle: 'transferencia' },
+    { cuenta_id: cuentaBancoId, monto: d.tarjeta, detalle: 'tarjeta' },
+  ].filter(parte => parte.monto > 0);
+};
+
+/**
+ * Cobra la parte de una persona. Devuelve el cobro y la comanda como quedó: si con esto se pagó todo,
+ * la comanda queda cobrada, la mesa liberada y el stock descontado.
+ */
+export const registrarPagoParcial = (datos: DatosPagoParcial): { pago: Pago; pedido: Pedido; cerrado: boolean } => {
+  const at = datos.at || new Date().toISOString();
+  return withStoreTransaction(() => {
+    const pedido = loadDemoPedidos().find(p => p.id === datos.pedidoId);
+    if (!pedido) throw new Error('La comanda ya no está.');
+    if (cerrada(pedido)) throw new Error('La comanda ya está cerrada.');
+    if (pedido.solicitud_cobro?.estado === 'ticket_emitido') {
+      throw new Error('Esta comanda tiene un ticket impreso por el total. Anulá el ticket para dividir la cuenta.');
+    }
+    const caja = loadCajasDiarias().find(item => item.id === datos.cajaId && item.estado === 'abierta');
+    if (!caja) throw new Error('La caja ya está cerrada.');
+    validarSeleccion(pedido, datos.seleccion);
+
+    const seleccion = datos.seleccion.filter(sel => sel.cantidad > 0).map(sel => ({ item_id: sel.item_id, cantidad: sel.cantidad }));
+    const subtotal = subtotalSeleccion(pedido, seleccion);
+    const descuento = redondear(datos.descuento || 0);
+    const recargo = redondear(datos.recargo || 0);
+    if (![descuento, recargo].every(v => Number.isFinite(v) && v >= 0)) throw new Error('El descuento y el recargo no pueden ser negativos.');
+    if (descuento > subtotal) throw new Error('El descuento no puede ser mayor que lo que paga esta persona.');
+    const total = redondear(subtotal - descuento + recargo);
+    const montos = montosPorMedio(datos.metodo_pago, total, datos.reparto);
+    const recibido = datos.efectivo_recibido;
+    if (datos.metodo_pago === 'efectivo' && recibido !== undefined && recibido < total) {
+      throw new Error('El efectivo que entregó no alcanza para esta parte.');
+    }
+    const persona = datos.persona.trim() || 'Persona';
+
+    const pago: Pago = {
+      id: nuevoId('pago'),
+      pedido_id: pedido.id,
+      cajero_id: datos.cajero_id,
+      comprador_nombre: datos.comprador_nombre?.trim() || 'Consumidor final',
+      tipo_comprobante: 'ticket',
+      metodo_pago: datos.metodo_pago,
+      monto: total,
+      ...montos,
+      descuento_aplicado: descuento,
+      lista_precio_id: datos.lista_precio?.id,
+      lista_precio_nombre: datos.lista_precio?.nombre,
+      recargo_aplicado: recargo,
+      total_cobrado: total,
+      vuelto: datos.metodo_pago === 'efectivo' && recibido !== undefined ? redondear(recibido - total) : 0,
+      created_at: at,
+      parcial: { persona, items: seleccion },
+      pedido: { ...pedidoDeSeleccion(pedido, seleccion), descuento, recargo, total },
+    };
+
+    const parcial: PagoParcialComanda = {
+      pago_id: pago.id,
+      persona,
+      items: seleccion,
+      subtotal,
+      descuento,
+      recargo,
+      total,
+      metodo_pago: datos.metodo_pago,
+      at,
+      cobrado_por: datos.actor.nombre,
+    };
+    let actualizado: Pedido = conEvento(
+      { ...pedido, pagos_parciales: [...(pedido.pagos_parciales || []), parcial], updated_at: at },
+      datos.actor,
+      'pago_parcial',
+      `${persona} pagó ${pesos(total)} en ${nombresMetodo[datos.metodo_pago]} (${seleccion.reduce((s, i) => s + i.cantidad, 0)} productos)`,
+      at,
+    );
+
+    const cerrado = totalPorPagar(actualizado) <= 0.009 && itemsPorPagar(actualizado).length === 0;
+    if (cerrado) {
+      const parciales = actualizado.pagos_parciales || [];
+      const sumaDescuentos = redondear(parciales.reduce((s, p) => s + p.descuento, 0));
+      const sumaRecargos = redondear(parciales.reduce((s, p) => s + p.recargo, 0));
+      actualizado = marcarPagada(
+        conTotales({ ...actualizado, estado: 'cobrado', descuento: sumaDescuentos, recargo: sumaRecargos, hora_cierre: at, updated_at: at }),
+        pago.id,
+        datos.actor,
+        at,
+      );
+    }
+
+    savePagos([pago, ...loadPagos()]);
+    saveDemoPedidos(loadDemoPedidos().map(p => (p.id === actualizado.id ? actualizado : p)));
+    const d = desglose(pago);
+    saveCajasDiarias(loadCajasDiarias().map(item => (
+      item.id === caja.id
+        ? {
+            ...item,
+            efectivo: item.efectivo + d.efectivo,
+            tarjeta: item.tarjeta + d.tarjeta,
+            transferencia: item.transferencia + d.transferencia,
+            total_ventas: item.total_ventas + total,
+            monto_esperado_efectivo: item.monto_esperado_efectivo + d.efectivo,
+          }
+        : item
+    )));
+    const referencia = `${etiquetaPedido(pedido)} (${persona})`;
+    partesEnCuentas(pago).forEach(parte => registrarEntradaCuenta({
+      cuenta_id: parte.cuenta_id,
+      monto: parte.monto,
+      fecha: dayKey(at),
+      origen: 'venta',
+      descripcion: `Venta ${referencia} - ${parte.detalle}`,
+    }));
+    if (cerrado) descontarStockPorVenta(actualizado);
+    sincronizarEstadoMesa(actualizado.mesa_id);
+    return { pago, pedido: actualizado, cerrado };
+  });
+};
+
+/**
+ * Anula el cobro de una parte: devuelve la plata, la saca de la caja y deja esos productos otra vez sin pagar.
+ * Si la comanda se había cerrado con ese pago, vuelve a abrirse (y el stock vuelve, como al anular un cobro).
+ */
+export const anularPagoParcial = (pago: Pago, actor: Actor, motivo: string) => {
+  const texto = motivo.trim();
+  if (!texto) throw new Error('Escribí por qué se anula el pago.');
+  if (!pago.parcial) throw new Error('Este cobro no es de una parte de la cuenta.');
+  if (!loadPagos().some(p => p.id === pago.id)) throw new Error('Ese cobro ya no está.');
+  const fecha = dayKey(pago.created_at);
+  const caja = loadCajasDiarias().find(item => item.fecha === fecha && item.estado === 'abierta');
+  if (!caja) throw new Error('La caja de ese día ya está cerrada. No se puede anular el pago.');
+
+  return withStoreTransaction(() => {
+    const pedido = loadDemoPedidos().find(p => p.id === pago.pedido_id);
+    if (!pedido) throw new Error('La comanda de ese pago ya no está.');
+    const estabaCerrada = pedido.estado === 'cobrado';
+    const at = new Date().toISOString();
+    let restaurado: Pedido = {
+      ...pedido,
+      pagos_parciales: (pedido.pagos_parciales || []).filter(p => p.pago_id !== pago.id),
+      updated_at: at,
+    };
+    if (estabaCerrada) {
+      restaurado = conTotales({ ...restaurado, estado: 'entregado', descuento: 0, recargo: 0 });
+      delete restaurado.hora_cierre;
+      if (restaurado.solicitud_cobro?.estado === 'pagada') {
+        restaurado = { ...restaurado, solicitud_cobro: { ...restaurado.solicitud_cobro, estado: 'rechazada', motivo_rechazo: `Pago anulado: ${texto}` } };
+      }
+    }
+    restaurado = conEvento(
+      restaurado,
+      actor,
+      'pago_parcial_anulado',
+      `${pago.parcial?.persona}: ${pesos(pago.total_cobrado)}. Motivo: ${texto}`,
+      at,
+    );
+
+    const referencia = `${etiquetaPedido(pedido)} (${pago.parcial?.persona})`;
+    partesEnCuentas(pago).forEach(parte => registrarSalidaCuenta({
+      cuenta_id: parte.cuenta_id,
+      monto: parte.monto,
+      origen: 'ajuste',
+      fecha,
+      descripcion: `Anulación de venta ${referencia} - ${parte.detalle}: ${texto}`,
+    }));
+    if (estabaCerrada) reponerStockPorVenta(pedido);
+    saveDemoPedidos(loadDemoPedidos().map(p => (p.id === restaurado.id ? restaurado : p)));
+    savePagos(loadPagos().filter(p => p.id !== pago.id));
+    const d = desglose(pago);
+    saveCajasDiarias(loadCajasDiarias().map(item => (
+      item.id !== caja.id
+        ? item
+        : {
+            ...item,
+            efectivo: Math.max(0, item.efectivo - d.efectivo),
+            tarjeta: Math.max(0, item.tarjeta - d.tarjeta),
+            transferencia: Math.max(0, item.transferencia - d.transferencia),
+            total_ventas: Math.max(0, item.total_ventas - pago.total_cobrado),
+            monto_esperado_efectivo: Math.max(item.monto_inicial, item.monto_esperado_efectivo - d.efectivo),
+          }
+    )));
+    sincronizarEstadoMesa(restaurado.mesa_id);
+    return restaurado;
+  });
+};
