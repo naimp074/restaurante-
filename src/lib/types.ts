@@ -337,6 +337,11 @@ export interface SolicitudCobro {
   ticket_por_nombre?: string;
   /** Lo que dice el ticket impreso. Hasta anularlo, caja cobra exactamente esto. */
   ticket?: { total: number; descuento: number; recargo: number; metodo_pago: MetodoPago };
+  /**
+   * Cuenta dividida armada por la moza: quién paga qué y cómo. Caja cobra cada persona por separado
+   * (con su ticket o su factura) y puede cambiar lo que haga falta al cobrar.
+   */
+  division?: PropuestaDivision[];
   resuelta_at?: string;
   resuelta_por_id?: string;
   resuelta_por_nombre?: string;
@@ -428,6 +433,16 @@ export interface UnidadesPagadas {
   cantidad: number;
 }
 
+/** Lo que la moza anotó que paga una persona (cuenta dividida desde el pedido de cobro). */
+export interface PropuestaDivision {
+  id: string;
+  persona: string;
+  items: UnidadesPagadas[];
+  metodo_pago: MetodoPago;
+  /** Lo que sumaban sus productos al pedir el cobro. */
+  subtotal: number;
+}
+
 /** Lo que pagó una persona de una cuenta dividida. */
 export interface PagoParcialComanda {
   pago_id: string;
@@ -442,6 +457,8 @@ export interface PagoParcialComanda {
   metodo_pago: MetodoPago;
   at: string;
   cobrado_por?: string;
+  /** Si salió de la división que armó la moza: cuál de sus personas es. */
+  propuesta_id?: string;
 }
 
 export interface Pago {

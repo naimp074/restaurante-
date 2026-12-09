@@ -1,5 +1,5 @@
-import type { MetodoPago, Pago, PagoParcialComanda, Pedido, PedidoItem, RepartoMixto, UnidadesPagadas } from './types';
-import { conEvento, conTotales, marcarPagada, type Actor } from './cobroComanda';
+import type { MetodoPago, Pago, PagoParcialComanda, Pedido, PedidoItem, PropuestaDivision, RepartoMixto, SolicitudCobro, UnidadesPagadas } from './types';
+import { cobroEnCurso, conEvento, conTotales, itemsSinEnviar, marcarPagada, type Actor } from './cobroComanda';
 import { loadDemoPedidos, saveDemoPedidos } from './demoStore';
 import { loadPagos, savePagos } from './pagosStore';
 import { loadCajasDiarias, saveCajasDiarias } from './cajaStore';
@@ -114,6 +114,8 @@ export type DatosPagoParcial = {
   /** Efectivo que entregó, para el vuelto (opcional). */
   efectivo_recibido?: number;
   comprador_nombre?: string;
+  /** Si es una de las personas que anotó la moza al pedir el cobro. */
+  propuesta_id?: string;
   cajaId: string;
   cajero_id?: string;
   actor: Actor;
@@ -216,6 +218,7 @@ export const registrarPagoParcial = (datos: DatosPagoParcial): { pago: Pago; ped
       metodo_pago: datos.metodo_pago,
       at,
       cobrado_por: datos.actor.nombre,
+      ...(datos.propuesta_id ? { propuesta_id: datos.propuesta_id } : {}),
     };
     let actualizado: Pedido = conEvento(
       { ...pedido, pagos_parciales: [...(pedido.pagos_parciales || []), parcial], updated_at: at },
@@ -332,4 +335,120 @@ export const anularPagoParcial = (pago: Pago, actor: Actor, motivo: string) => {
     sincronizarEstadoMesa(restaurado.mesa_id);
     return restaurado;
   });
+};
+
+/* ---------- La moza divide la cuenta al pedir el cobro ---------- */
+
+/** Medios que puede anotar la moza por persona. El mixto lo arma caja al cobrar, si hace falta. */
+export const mediosPorPersona: { id: Exclude<MetodoPago, 'tarjeta' | 'mixto'>; label: string }[] = [
+  { id: 'efectivo', label: 'Efectivo' },
+  { id: 'transferencia', label: 'Transferencia' },
+  { id: 'debito', label: 'Débito' },
+  { id: 'credito', label: 'Crédito' },
+  { id: 'mercado_pago', label: 'Mercado Pago' },
+];
+
+export type PersonaDivision = { persona: string; items: UnidadesPagadas[]; metodo_pago: MetodoPago | null };
+
+export const nuevaPersona = (): PersonaDivision => ({ persona: '', items: [], metodo_pago: null });
+
+/** Unidades de cada producto que ya anotó alguna persona de la división. */
+export const unidadesAsignadas = (personas: Pick<PersonaDivision, 'items'>[], itemId: string) =>
+  personas.reduce((suma, p) => suma + p.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0), 0);
+
+/** Lo que todavía nadie anotó (ni pagó). */
+export const sinAsignar = (pedido: Pedido, personas: Pick<PersonaDivision, 'items'>[]) =>
+  itemsPorPagar(pedido)
+    .map(({ item, libres }) => ({ item, libres: libres - unidadesAsignadas(personas, item.id) }))
+    .filter(fila => fila.libres > 0);
+
+/** Qué falta para poder mandar la división a caja, o null si está lista. */
+export const errorDivision = (pedido: Pedido, personas: PersonaDivision[]): string | null => {
+  const conProductos = personas.filter(p => p.items.some(i => i.cantidad > 0));
+  if (conProductos.length < 2) return 'Para dividir tienen que pagar por lo menos dos personas.';
+  for (const [indice, p] of personas.entries()) {
+    const nombre = p.persona.trim() || `Persona ${indice + 1}`;
+    if (!p.items.some(i => i.cantidad > 0)) return `${nombre} no tiene productos. Elegíselos o sacala.`;
+    if (!p.metodo_pago) return `Elegí cómo paga ${nombre}.`;
+    if (!mediosPorPersona.some(m => m.id === p.metodo_pago)) return `Elegí cómo paga ${nombre}.`;
+    if (p.items.some(i => !Number.isInteger(i.cantidad) || i.cantidad < 0)) return 'Se divide por unidades enteras.';
+  }
+  for (const { item, libres } of itemsPorPagar(pedido)) {
+    const asignadas = unidadesAsignadas(personas, item.id);
+    if (asignadas > libres) return `${item.producto?.nombre || 'Un producto'}: hay ${libres} y anotaste ${asignadas}.`;
+  }
+  const libresIds = new Set(itemsPorPagar(pedido).map(f => f.item.id));
+  if (personas.some(p => p.items.some(i => i.cantidad > 0 && !libresIds.has(i.item_id)))) {
+    return 'Uno de los productos ya no está en la comanda o ya se pagó.';
+  }
+  const faltan = sinAsignar(pedido, personas);
+  if (faltan.length) {
+    return `Falta decir quién paga: ${faltan.map(f => `${f.libres}x ${f.item.producto?.nombre || 'Producto'}`).join(', ')}.`;
+  }
+  return null;
+};
+
+/**
+ * La moza pide el cobro con la cuenta dividida: cada persona con sus productos y su medio.
+ * Caja la recibe armada y cobra a cada una por separado.
+ */
+export const nuevaSolicitudDividida = (
+  pedido: Pedido,
+  personas: PersonaDivision[],
+  actor: Actor,
+  at = new Date().toISOString(),
+): Pedido => {
+  if (cerrada(pedido)) throw new Error('La comanda ya está cerrada.');
+  if (cobroEnCurso(pedido)) throw new Error('Esta comanda ya tiene un pedido de cobro en caja.');
+  if (!itemsPorPagar(pedido).length) throw new Error('La comanda no tiene productos para cobrar.');
+  if (itemsSinEnviar(pedido).length) throw new Error('Hay productos sin enviar a cocina. Enviálos o sacalos antes de pedir el cobro.');
+  const problema = errorDivision(pedido, personas);
+  if (problema) throw new Error(problema);
+
+  const division: PropuestaDivision[] = personas.map((p, indice) => {
+    const items = p.items.filter(i => i.cantidad > 0).map(i => ({ item_id: i.item_id, cantidad: i.cantidad }));
+    return {
+      id: nuevoId('div'),
+      persona: p.persona.trim() || `Persona ${indice + 1}`,
+      items,
+      metodo_pago: p.metodo_pago as MetodoPago,
+      subtotal: subtotalSeleccion(pedido, items),
+    };
+  });
+  const medios = new Set(division.map(d => d.metodo_pago));
+  const solicitud: SolicitudCobro = {
+    id: nuevoId('sol'),
+    estado: 'solicitado',
+    // Si todos pagan igual, ese medio; si no, "mixto" (el detalle está en cada persona).
+    metodo_pago: medios.size === 1 ? division[0].metodo_pago : 'mixto',
+    division,
+    subtotal: pedido.subtotal,
+    descuento: pedido.descuento || 0,
+    recargo: pedido.recargo || 0,
+    total: pedido.total,
+    solicitada_at: at,
+    solicitada_por_id: actor.id,
+    solicitada_por_nombre: actor.nombre,
+  };
+  const conSolicitud: Pedido = { ...pedido, solicitud_cobro: solicitud, cuenta_pedida_at: pedido.cuenta_pedida_at || at, updated_at: at };
+  const detalle = division.map(d => `${d.persona} ${pesos(d.subtotal)} ${nombresMetodo[d.metodo_pago]}`).join(' · ');
+  return conEvento(conSolicitud, actor, 'cobro_solicitado', `Cuenta dividida: ${detalle}`, at);
+};
+
+/** La división de la moza, si caja la tiene que cobrar. */
+export const divisionEnCaja = (pedido: Pedido): PropuestaDivision[] =>
+  (cobroEnCurso(pedido) && pedido.solicitud_cobro?.estado === 'solicitado' ? pedido.solicitud_cobro.division : undefined) || [];
+
+/** Personas de la división que todavía no pagaron (si se anula su pago, vuelven a aparecer). */
+export const propuestasPendientes = (pedido: Pedido) => {
+  const cobradas = new Set((pedido.pagos_parciales || []).map(p => p.propuesta_id).filter(Boolean));
+  return divisionEnCaja(pedido).filter(d => !cobradas.has(d.id));
+};
+
+/** Lo que anotó la moza, ajustado a lo que hoy queda sin pagar (por si caja ya cobró algo distinto). */
+export const seleccionDePropuesta = (pedido: Pedido, propuesta: PropuestaDivision): UnidadesPagadas[] => {
+  const libres = new Map(itemsPorPagar(pedido).map(f => [f.item.id, f.libres]));
+  return propuesta.items
+    .map(i => ({ item_id: i.item_id, cantidad: Math.min(i.cantidad, libres.get(i.item_id) || 0) }))
+    .filter(i => i.cantidad > 0);
 };

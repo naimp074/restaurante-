@@ -23,7 +23,7 @@ import { useStore, withStoreTransaction, writeStore } from '../lib/storeSync';
 import { calcularAjusteLista, useListasPrecios } from '../lib/listasPreciosStore';
 import { loadCajasDiarias, saveCajasDiarias, useCajas } from '../lib/cajaStore';
 import { loadPagos, savePagos, usePagos } from '../lib/pagosStore';
-import { anularPagoParcial, tienePagosParciales, totalPorPagar } from '../lib/pagosParciales';
+import { anularPagoParcial, divisionEnCaja, tienePagosParciales, totalPorPagar } from '../lib/pagosParciales';
 import { DividirCuenta } from '../components/DividirCuenta';
 import { sincronizarEstadoMesa } from '../lib/mesasStore';
 import { tomarPedidoACobrar } from '../lib/mesaAAbrir';
@@ -233,7 +233,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
   const [avisoSolicitud, setAvisoSolicitud] = useState('');
   // Lo que dice el ticket impreso: mientras exista, el cobro tiene que ser exactamente eso.
   const fijado = selectedPedido ? importeFijado(selectedPedido) : null;
-  const modoDividir = Boolean(selectedPedido && (dividiendo || tienePagosParciales(selectedPedido)));
+  const modoDividir = Boolean(selectedPedido && (dividiendo || tienePagosParciales(selectedPedido) || divisionEnCaja(selectedPedido).length > 0));
 
   useEffect(() => {
     if (modoDemo) return;
@@ -1699,7 +1699,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                 </div>
                 <div className="text-xs text-slate-500 mt-0.5">
                   {pedido.empleado?.nombre}
-                  {cobroEnCurso(pedido) && pedido.solicitud_cobro && ` · ${nombreMedio(pedido.solicitud_cobro.metodo_pago)} · ${new Date(pedido.solicitud_cobro.solicitada_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}`}
+                  {cobroEnCurso(pedido) && pedido.solicitud_cobro && ` · ${pedido.solicitud_cobro.division?.length ? 'Cuenta dividida' : nombreMedio(pedido.solicitud_cobro.metodo_pago)} · ${new Date(pedido.solicitud_cobro.solicitada_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}`}
                 </div>
                 <div className="flex justify-between mt-1">
                   <span className="text-xs text-slate-400">
@@ -1778,7 +1778,12 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                     </div>
                     <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-sm">
                       <dt className="opacity-75">Moza</dt><dd className="text-right font-medium">{solicitud.solicitada_por_nombre}</dd>
-                      <dt className="opacity-75">Medio elegido</dt><dd className="text-right font-medium">{nombreMedio(solicitud.metodo_pago)}</dd>
+                      {solicitud.division?.length ? (<>
+                        <dt className="opacity-75">Cómo pagan</dt>
+                        <dd className="text-right font-medium">Cuenta dividida · {solicitud.division.length} personas</dd>
+                      </>) : (<>
+                        <dt className="opacity-75">Medio elegido</dt><dd className="text-right font-medium">{nombreMedio(solicitud.metodo_pago)}</dd>
+                      </>)}
                       {solicitud.metodo_pago === 'mixto' && solicitud.reparto && (<>
                         <dt className="opacity-75">Cómo paga</dt>
                         <dd className="text-right font-medium">{describirReparto(solicitud.reparto)}</dd>
@@ -1797,6 +1802,16 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                         La comanda ya no suma lo que se pidió cobrar ({formatMoney(selectedPedido.total)}). Devolvela a la moza para que la revise.
                       </p>
                     )}
+                    {solicitud.division?.length ? (
+                      // Cuenta dividida: cada persona lleva su ticket o su factura al cobrarla (abajo).
+                      <button
+                        type="button"
+                        onClick={() => { setDevolviendo('rechazar'); setDevolverError(''); }}
+                        className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-red-200 bg-white px-3 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        <Undo2 size={15} />Devolver a la moza
+                      </button>
+                    ) : (
                     <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <button
                         type="button"
@@ -1824,6 +1839,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                         </button>
                       )}
                     </div>
+                    )}
                     {estado === 'ticket_emitido' && (
                       <button
                         type="button"
@@ -1838,6 +1854,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
               })()}
               {modoDividir && selectedPedido ? (
                 <DividirCuenta
+                  key={selectedPedido.id}
                   pedido={selectedPedido}
                   pagos={pagosRegistrados}
                   listasPrecios={listasPrecios}

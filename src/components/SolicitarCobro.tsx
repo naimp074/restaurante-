@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Banknote, Send, X } from 'lucide-react';
+import { Banknote, Send, User, Users, X } from 'lucide-react';
 import type { MetodoPago, Pedido, RepartoMixto } from '../lib/types';
 import { errorReparto, mediosReparto, mediosSolicitud, totalReparto } from '../lib/cobroComanda';
 import { etiquetaPedido, numeroComanda } from '../lib/pedidosCanal';
 import { DetalleItem } from './OpcionesProducto';
+import { errorDivision, itemsPorPagar, nuevaPersona, type PersonaDivision } from '../lib/pagosParciales';
+import DividirAlPedirCobro from './DividirAlPedirCobro';
 
 type Props = {
   pedido: Pedido;
@@ -11,6 +13,8 @@ type Props = {
   error: string;
   onCerrar: () => void;
   onConfirmar: (metodo: MetodoPago, reparto?: RepartoMixto) => void;
+  /** Cuenta dividida: cada persona con sus productos y su medio. */
+  onConfirmarDividido: (personas: PersonaDivision[]) => void;
 };
 
 const plata = (monto: number) => `$${monto.toLocaleString('es-AR', { maximumFractionDigits: 2 })}`;
@@ -30,7 +34,13 @@ const leerMonto = (texto: string) => {
 const escribirMonto = (monto: number) => (monto > 0 ? String(monto).replace('.', ',') : '');
 
 /** La moza pide el cobro: elige el medio y lo manda a caja. No cobra ni cierra la comanda. */
-export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onConfirmar }: Props) {
+export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onConfirmar, onConfirmarDividido }: Props) {
+  const [dividir, setDividir] = useState(false);
+  const [personas, setPersonas] = useState<PersonaDivision[]>(() => [nuevaPersona(), nuevaPersona()]);
+  const [activa, setActiva] = useState(0);
+  const problemaDivision = dividir ? errorDivision(pedido, personas) : null;
+  // Para dividir hacen falta por lo menos dos unidades (dos productos, o 2 de lo mismo).
+  const sePuedeDividir = itemsPorPagar(pedido).reduce((suma, f) => suma + f.libres, 0) >= 2;
   const [metodo, setMetodo] = useState<MetodoPago | null>(null);
   const [montos, setMontos] = useState<Montos>(sinMontos);
   const items = (pedido.items || []).filter(item => item.estado !== 'cancelado');
@@ -45,7 +55,7 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
   const problemaMixto = esMixto ? errorReparto(reparto, pedido.total) : null;
   const sumaMixto = totalReparto(reparto);
   const resto = Math.round((pedido.total - sumaMixto) * 100) / 100;
-  const puedeEnviar = Boolean(metodo) && !problemaMixto && !enviando;
+  const puedeEnviar = dividir ? !problemaDivision && !enviando : Boolean(metodo) && !problemaMixto && !enviando;
 
   /** Pone en ese medio lo que falta para llegar al total. */
   const completarCon = (medio: keyof RepartoMixto) => {
@@ -54,6 +64,10 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
   };
 
   const enviar = () => {
+    if (dividir) {
+      if (puedeEnviar) onConfirmarDividido(personas);
+      return;
+    }
     if (!metodo || !puedeEnviar) return;
     onConfirmar(metodo, esMixto ? reparto : undefined);
   };
@@ -82,6 +96,28 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {sePuedeDividir && <div role="group" aria-label="¿Quién paga?" className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1">
+            {[
+              { valor: false, label: 'Paga uno solo', Icono: User },
+              { valor: true, label: 'Cada uno lo suyo', Icono: Users },
+            ].map(({ valor, label, Icono }) => (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={dividir === valor}
+                onClick={() => setDividir(valor)}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-2.5 text-sm font-semibold transition-all ${
+                  dividir === valor ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-500'
+                }`}
+              >
+                <Icono size={16} />{label}
+              </button>
+            ))}
+          </div>}
+
+          {dividir ? (
+            <DividirAlPedirCobro pedido={pedido} personas={personas} activa={activa} onCambiar={setPersonas} onActiva={setActiva} />
+          ) : (<>
           <ul className="divide-y divide-slate-100 rounded-xl border border-slate-100">
             {items.map(item => (
               <li key={item.id} className="flex justify-between gap-3 px-3 py-2 text-sm">
@@ -166,6 +202,11 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
               </p>
             </fieldset>
           )}
+          </>)}
+
+          {dividir && problemaDivision && (
+            <p className="text-xs text-slate-500">{problemaDivision}</p>
+          )}
 
           {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-medium text-red-700">{error}</p>}
         </div>
@@ -180,7 +221,7 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
             disabled={!puedeEnviar}
             className="flex flex-[2] items-center justify-center gap-2 rounded-xl bg-emerald-600 py-3 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
           >
-            <Send size={16} />{enviando ? 'Enviando…' : 'Enviar solicitud a Caja'}
+            <Send size={16} />{enviando ? 'Enviando…' : dividir ? 'Enviar cuenta dividida a Caja' : 'Enviar solicitud a Caja'}
           </button>
         </div>
       </div>
