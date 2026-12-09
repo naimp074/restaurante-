@@ -204,7 +204,7 @@ test('la moza manda la cuenta dividida: caja la recibe con cada persona, su part
 
 test('no deja mandar una división incompleta o pasada', () => {
   const base = personas();
-  assert.match(api.errorDivision(pedido(), base.slice(0, 2)), /Falta decir quién paga: 1x Coca-Cola, 1x Pizza/);
+  assert.match(api.errorDivision(pedido(), base.slice(0, 2)), /Falta decir quién paga: 1 Coca-Cola, 1 Pizza/);
   assert.match(api.errorDivision(pedido(), [{ ...base[0], items: [{ item_id: 'coca', cantidad: 3 }] }, base[1]]), /Coca-Cola: hay 2 y anotaste 3/);
   assert.match(api.errorDivision(pedido(), [base[0], { ...base[1], metodo_pago: null }, base[2]]), /Elegí cómo paga Ana/);
   assert.match(api.errorDivision(pedido(), [...base, { persona: 'Juan', items: [], metodo_pago: 'efectivo' }]), /Juan no tiene productos/);
@@ -237,4 +237,83 @@ test('si caja ya cobró algo distinto, la parte de la moza se ajusta a lo que qu
   const [pablo, , lu] = pedidoGuardado().solicitud_cobro.division;
   assert.deepEqual(api.seleccionDePropuesta(pedidoGuardado(), pablo), [{ item_id: 'avocado', cantidad: 1 }]);
   assert.deepEqual(api.seleccionDePropuesta(pedidoGuardado(), lu), [{ item_id: 'pizza', cantidad: 1 }]);
+});
+
+// ---------- Partes iguales y productos compartidos ----------
+
+test('una pizza para dos: cada uno paga la mitad', () => {
+  cobrar('Pablo', [{ item_id: 'pizza', cantidad: 0.5 }]);
+  assert.equal(api.totalPorPagar(pedidoGuardado()), 30000);
+  assert.equal(api.unidadesPagadas(pedidoGuardado(), 'pizza'), 0.5);
+  const { pago } = cobrar('Ana', [{ item_id: 'pizza', cantidad: 0.5 }]);
+  assert.equal(pago.total_cobrado, 4000);
+  assert.equal(pago.pedido.items[0].cantidad, 0.5);
+  assert.match(pedidoGuardado().historial.at(-1).detalle, /½ Pizza/);
+  assert.equal(api.itemsPorPagar(pedidoGuardado()).some(f => f.item.id === 'pizza'), false);
+});
+
+test('un producto entre tres: los centavos suman justo lo que vale', () => {
+  const tercio = 1 / 3;
+  const a = cobrar('A', [{ item_id: 'pizza', cantidad: tercio }]).pago.total_cobrado;
+  const b = cobrar('B', [{ item_id: 'pizza', cantidad: tercio }]).pago.total_cobrado;
+  const c = cobrar('C', [{ item_id: 'pizza', cantidad: tercio }]).pago.total_cobrado;
+  assert.deepEqual([a, b, c], [2666.67, 2666.67, 2666.67]);
+  assert.throws(() => cobrar('D', [{ item_id: 'pizza', cantidad: 0.1 }]), /quedan 0 sin pagar/);
+  // Quien paga lo último de la mesa paga justo lo que falta: la mesa suma lo que vale, al centavo.
+  const resto = cobrar('Resto', [{ item_id: 'light', cantidad: 1 }, { item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 2 }]);
+  assert.equal(resto.pago.total_cobrado, 25999.99);
+  assert.equal(resto.cerrado, true);
+  assert.equal(caja().total_ventas, 34000);
+});
+
+test('caja divide lo que falta en partes iguales y la mesa cierra justo', () => {
+  const totales = [];
+  for (let faltan = 3; faltan >= 1; faltan--) {
+    const seleccion = api.parteIgualDeLoQueFalta(pedidoGuardado(), faltan);
+    const r = cobrar(`Parte ${4 - faltan}`, seleccion);
+    totales.push(r.pago.total_cobrado);
+    if (faltan === 1) assert.equal(r.cerrado, true);
+  }
+  assert.deepEqual(totales, [11333.33, 11333.33, 11333.34]);
+  assert.equal(caja().total_ventas, 34000);
+  assert.equal(pedidoGuardado().estado, 'cobrado');
+  // El stock se descuenta entero, una vez.
+  assert.equal(stockCoca(), 8);
+});
+
+test('la moza divide en partes iguales con un toque', () => {
+  const personas = api.repartirEnPartesIguales(pedido(), 3, [{ persona: 'Pablo', items: [], metodo_pago: 'efectivo' }]);
+  assert.equal(personas.length, 3);
+  assert.equal(personas[0].persona, 'Pablo');
+  assert.equal(personas[0].metodo_pago, 'efectivo');
+  const subtotales = api.subtotalesDivision(pedido(), personas);
+  assert.equal(Math.round(subtotales.reduce((a, b) => a + b, 0) * 100) / 100, 34000);
+  assert.match(api.errorDivision(pedido(), personas), /Elegí cómo paga Persona 2/);
+  const listas = personas.map(p => ({ ...p, metodo_pago: p.metodo_pago || 'debito' }));
+  assert.equal(api.errorDivision(pedido(), listas), null);
+  const p = api.nuevaSolicitudDividida(pedido(), listas, moza);
+  assert.deepEqual(p.solicitud_cobro.division.map(d => d.subtotal), subtotales);
+});
+
+test('la moza comparte un producto entre dos personas', () => {
+  const base = [
+    { persona: 'Pablo', items: [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 1 }, { item_id: 'light', cantidad: 1 }], metodo_pago: 'efectivo' },
+    { persona: 'Ana', items: [{ item_id: 'coca', cantidad: 1 }], metodo_pago: 'debito' },
+  ];
+  const conPizza = api.compartirUnidad(base, 'pizza', [0, 1]);
+  assert.deepEqual(conPizza.map(p => p.items.find(i => i.item_id === 'pizza').cantidad), [0.5, 0.5]);
+  assert.deepEqual(api.subtotalesDivision(pedido(), conPizza), [26000, 8000]);
+  assert.equal(api.errorDivision(pedido(), conPizza), null);
+});
+
+test('las cantidades se muestran como fracciones', () => {
+  assert.equal(api.textoCantidad(2), '2');
+  assert.equal(api.textoCantidad(0.5), '½');
+  assert.equal(api.textoCantidad(1 / 3), '⅓');
+  assert.equal(api.textoCantidad(1.5), '1 ½');
+  assert.equal(api.textoCantidad(0.333333334), '⅓');
+  assert.equal(api.textoCantidad(0.35), '0,35');
+  // En el ticket: "2x Coca-Cola" como siempre, o "½ Pizza" si es una parte.
+  assert.equal(api.cantidadYProducto(2, 'Coca-Cola'), '2x Coca-Cola');
+  assert.equal(api.cantidadYProducto(0.5, 'Pizza'), '½ Pizza');
 });
