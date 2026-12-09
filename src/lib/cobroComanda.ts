@@ -144,6 +144,18 @@ export const conEvento = (
 const describir = (item: PedidoItem) => `${item.cantidad}x ${item.producto?.nombre || 'Producto'}`;
 
 /** Por qué no se puede tocar el contenido de la comanda, o null si se puede. */
+/**
+ * Cuenta dividida: si alguien ya pagó unidades de este producto, no se puede corregir, anular ni cambiar el precio
+ * (la cuenta dejaría de cerrar). Primero hay que anular ese pago en caja.
+ */
+export const bloqueoItemPagado = (pedido: Pedido, itemId: string): string | null => {
+  const pagadas = (pedido.pagos_parciales || []).reduce(
+    (suma, parcial) => suma + parcial.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0),
+    0,
+  );
+  return pagadas > 0 ? 'Ese producto ya lo pagó alguien de la mesa. Para cambiarlo, caja tiene que anular ese pago.' : null;
+};
+
 export const bloqueoEdicion = (pedido: Pedido): string | null => {
   if (cerrada(pedido)) return 'La comanda ya está cerrada.';
   const estado = pedido.solicitud_cobro?.estado;
@@ -294,6 +306,8 @@ export const corregirItemPendiente = (
   if (bloqueo) throw new Error(bloqueo);
   const item = (pedido.items || []).find(i => i.id === itemId);
   if (!item) throw new Error('Ese producto ya no está en la comanda.');
+  const pagado = bloqueoItemPagado(pedido, itemId);
+  if (pagado) throw new Error(pagado);
   if (!itemEditable(item)) throw new Error('Cocina ya lo empezó: solo se puede anular.');
   const cantidad = cambios.cantidad ?? item.cantidad;
   const precio = cambios.precio_unitario ?? item.precio_unitario;
@@ -338,6 +352,8 @@ export const cambiarPrecioItem = (
   const item = (pedido.items || []).find(i => i.id === itemId);
   if (!item) throw new Error('Ese producto ya no está en la comanda.');
   if (item.estado === 'cancelado') throw new Error('Ese producto está anulado.');
+  const pagado = bloqueoItemPagado(pedido, itemId);
+  if (pagado) throw new Error(pagado);
   const nuevoPrecio = Math.round(precio * 100) / 100;
   if (!Number.isFinite(nuevoPrecio) || nuevoPrecio < 0) throw new Error('Poné un precio válido (cero o más).');
   const razon = motivo.trim();
@@ -375,6 +391,8 @@ export const anularItem = (
   if (!texto) throw new Error('Escribí el motivo de la anulación.');
   const item = (pedido.items || []).find(i => i.id === itemId);
   if (!item || item.estado === 'cancelado') throw new Error('Ese producto ya no está en la comanda.');
+  const pagado = bloqueoItemPagado(pedido, itemId);
+  if (pagado) throw new Error(pagado);
   const unidades = cantidad ?? item.cantidad;
   if (!Number.isInteger(unidades) || unidades <= 0 || unidades > item.cantidad) throw new Error(`Elegí cuántos anular (de 1 a ${item.cantidad}).`);
   const marca = { estado: 'cancelado' as const, anulado_por: actor.nombre, motivo_anulacion: texto, updated_at: at };

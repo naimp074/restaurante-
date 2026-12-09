@@ -296,6 +296,11 @@ export interface Pedido {
   cuenta_pedida_at?: string;
   /** El pedido de cobro que la moza mandó a caja (ver src/lib/cobroComanda.ts). */
   solicitud_cobro?: SolicitudCobro;
+  /**
+   * Cuenta dividida: lo que ya pagó cada persona (ver pagosParciales.ts). La mesa sigue abierta
+   * hasta que se pagan todos los productos; con el último pago se cierra.
+   */
+  pagos_parciales?: PagoParcialComanda[];
   /** Quién hizo qué con la comanda: envíos a cocina, correcciones, anulaciones y cobro. */
   historial?: EventoComanda[];
 }
@@ -353,6 +358,8 @@ export type TipoEventoComanda =
   | 'cobro_rechazado'
   | 'pagada'
   | 'pago_anulado'
+  | 'pago_parcial'
+  | 'pago_parcial_anulado'
   | 'mesa_cambiada'
   | 'comanda_liberada'
   | 'comandas_unidas';
@@ -415,6 +422,28 @@ export interface PedidoItem {
   producto?: Producto;
 }
 
+/** Unidades de un producto de la comanda que paga una persona. */
+export interface UnidadesPagadas {
+  item_id: string;
+  cantidad: number;
+}
+
+/** Lo que pagó una persona de una cuenta dividida. */
+export interface PagoParcialComanda {
+  pago_id: string;
+  persona: string;
+  items: UnidadesPagadas[];
+  /** Lo que sumaban esos productos, antes de descuento y recargo. */
+  subtotal: number;
+  descuento: number;
+  recargo: number;
+  /** Lo que se cobró. */
+  total: number;
+  metodo_pago: MetodoPago;
+  at: string;
+  cobrado_por?: string;
+}
+
 export interface Pago {
   id: string;
   pedido_id: string;
@@ -435,6 +464,11 @@ export interface Pago {
   total_cobrado: number;
   vuelto: number;
   created_at: string;
+  /**
+   * Cobro de una parte de la cuenta (cuenta dividida). `pedido` guarda solo los productos de esa persona,
+   * para el ticket y la factura.
+   */
+  parcial?: { persona: string; items: UnidadesPagadas[] };
   pedido?: Pedido;
   cajero?: Profile;
 }

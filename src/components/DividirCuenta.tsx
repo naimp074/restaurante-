@@ -1,0 +1,360 @@
+import { useMemo, useState } from 'react';
+import { Check, Lock, Minus, Plus, Undo2, Users } from 'lucide-react';
+import type { ListaPrecio, MetodoPago, Pago, Pedido, UnidadesPagadas } from '../lib/types';
+import type { Actor } from '../lib/cobroComanda';
+import { calcularAjusteLista } from '../lib/listasPreciosStore';
+import {
+  anularPagoParcial,
+  itemsPorPagar,
+  pedidoDeSeleccion,
+  registrarPagoParcial,
+  subtotalSeleccion,
+  totalPagadoParcial,
+  totalPorPagar,
+  unidadesPagadas,
+} from '../lib/pagosParciales';
+
+const pesos = (n: number) => `$${n.toLocaleString('es-AR', { maximumFractionDigits: 2 })}`;
+
+const metodos: { id: Exclude<MetodoPago, 'tarjeta'>; label: string }[] = [
+  { id: 'efectivo', label: 'Efectivo' },
+  { id: 'transferencia', label: 'Transferencia' },
+  { id: 'debito', label: 'Débito' },
+  { id: 'credito', label: 'Crédito' },
+  { id: 'mercado_pago', label: 'Mercado Pago' },
+  { id: 'mixto', label: 'Mixto' },
+];
+const nombreMetodo = (m: MetodoPago) => metodos.find(x => x.id === m)?.label || (m === 'tarjeta' ? 'Tarjeta' : m);
+
+interface Props {
+  pedido: Pedido;
+  pagos: Pago[];
+  listasPrecios: ListaPrecio[];
+  cajaId?: string;
+  cajeroId?: string;
+  actor: Actor;
+  onCobrado: (pago: Pago, pedido: Pedido, cerrado: boolean) => void;
+  onAnulado: (pedido: Pedido) => void;
+  onSalir: () => void;
+}
+
+/**
+ * Cuenta dividida: se elige una persona, los productos que paga (por unidad), cómo paga y su descuento.
+ * Cada persona es un cobro propio (con su ticket o su factura, a elección de la cajera). La mesa queda abierta
+ * con lo que falta hasta el último pago.
+ */
+export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, actor, onCobrado, onAnulado, onSalir }: Props) {
+  const parciales = pedido.pagos_parciales || [];
+  const porPagar = itemsPorPagar(pedido);
+  const falta = totalPorPagar(pedido);
+  const [persona, setPersona] = useState('');
+  const [seleccion, setSeleccion] = useState<Record<string, number>>({});
+  const [metodo, setMetodo] = useState<Exclude<MetodoPago, 'tarjeta'>>('efectivo');
+  const [descuentoManual, setDescuentoManual] = useState<number | null>(null);
+  const [pctTexto, setPctTexto] = useState<string | null>(null);
+  const [recibido, setRecibido] = useState('');
+  const [reparto, setReparto] = useState({ efectivo: '', transferencia: '', debito: '', credito: '' });
+  const [error, setError] = useState('');
+  const [anulando, setAnulando] = useState<{ pagoId: string; motivo: string } | null>(null);
+  const [guardando, setGuardando] = useState(false);
+
+  const nombrePorDefecto = `Persona ${parciales.length + 1}`;
+  const elegidas: UnidadesPagadas[] = Object.entries(seleccion)
+    .filter(([, cantidad]) => cantidad > 0)
+    .map(([item_id, cantidad]) => ({ item_id, cantidad }));
+  const subtotal = subtotalSeleccion(pedido, elegidas);
+
+  // La lista de precios del medio (ej: descuento por efectivo) se aplica sola sobre lo que paga esta persona.
+  const lista = metodo === 'mixto' ? null : listasPrecios.find(l => l.metodo_pago === metodo) || null;
+  const ajusteLista = useMemo(
+    () => (lista && elegidas.length ? calcularAjusteLista(pedidoDeSeleccion(pedido, elegidas), lista) : 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lista, pedido, JSON.stringify(elegidas)],
+  );
+  const listaEsRecargo = lista?.tipo_ajuste === 'recargo';
+  const recargo = listaEsRecargo ? ajusteLista : 0;
+  const descuento = Math.min(subtotal, descuentoManual ?? (listaEsRecargo ? 0 : ajusteLista));
+  const total = Math.max(0, Math.round((subtotal - descuento + recargo) * 100) / 100);
+  const vuelto = metodo === 'efectivo' && recibido.trim() !== '' ? Number(recibido) - total : 0;
+
+  const cambiar = (itemId: string, delta: number, libres: number) => {
+    setError('');
+    setSeleccion(prev => ({ ...prev, [itemId]: Math.min(libres, Math.max(0, (prev[itemId] || 0) + delta)) }));
+  };
+  const todoLoQueFalta = () => {
+    setError('');
+    setSeleccion(Object.fromEntries(porPagar.map(({ item, libres }) => [item.id, libres])));
+  };
+  const limpiar = () => {
+    setPersona('');
+    setSeleccion({});
+    setMetodo('efectivo');
+    setDescuentoManual(null);
+    setPctTexto(null);
+    setRecibido('');
+    setReparto({ efectivo: '', transferencia: '', debito: '', credito: '' });
+    setError('');
+  };
+
+  const cobrar = () => {
+    if (guardando) return;
+    if (!cajaId) { setError('Abrí la caja para cobrar.'); return; }
+    setGuardando(true);
+    try {
+      const { pago, pedido: actualizado, cerrado } = registrarPagoParcial({
+        pedidoId: pedido.id,
+        persona: persona.trim() || nombrePorDefecto,
+        seleccion: elegidas,
+        metodo_pago: metodo,
+        reparto: metodo === 'mixto'
+          ? { efectivo: Number(reparto.efectivo) || 0, transferencia: Number(reparto.transferencia) || 0, debito: Number(reparto.debito) || 0, credito: Number(reparto.credito) || 0 }
+          : undefined,
+        descuento,
+        recargo,
+        lista_precio: lista && ajusteLista > 0 ? { id: lista.id, nombre: lista.nombre } : undefined,
+        efectivo_recibido: metodo === 'efectivo' && recibido.trim() !== '' ? Number(recibido) : undefined,
+        cajaId,
+        cajero_id: cajeroId,
+        actor,
+      });
+      limpiar();
+      onCobrado(pago, actualizado, cerrado);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo cobrar esta parte.');
+    } finally {
+      setGuardando(false);
+    }
+  };
+
+  const anular = () => {
+    if (!anulando) return;
+    const pago = pagos.find(p => p.id === anulando.pagoId);
+    try {
+      if (!pago) throw new Error('Ese cobro ya no está.');
+      const actualizado = anularPagoParcial(pago, actor, anulando.motivo);
+      setAnulando(null);
+      onAnulado(actualizado);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo anular el pago.');
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-700"><Users size={16} />Dividir cuenta</h4>
+        {parciales.length === 0 && (
+          <button type="button" onClick={onSalir} className="text-xs font-medium text-slate-500 hover:text-slate-800">
+            Cobrar todo junto
+          </button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <div className="rounded-xl bg-slate-50 px-3 py-2">
+          <p className="text-xs text-slate-500">Ya pagaron</p>
+          <p className="text-lg font-bold text-slate-800">{pesos(totalPagadoParcial(pedido))}</p>
+        </div>
+        <div className="rounded-xl bg-amber-50 px-3 py-2">
+          <p className="text-xs text-amber-700">Falta cobrar</p>
+          <p className="text-lg font-bold text-amber-800">{pesos(falta)}</p>
+        </div>
+      </div>
+
+      {parciales.length > 0 && (
+        <div className="space-y-1.5">
+          {parciales.map(parcial => (
+            <div key={parcial.pago_id} className="rounded-xl border border-emerald-100 bg-emerald-50 px-3 py-2">
+              <div className="flex items-center justify-between gap-2 text-sm">
+                <span className="flex items-center gap-1.5 font-medium text-emerald-800"><Check size={14} />{parcial.persona}</span>
+                <span className="text-emerald-800">{pesos(parcial.total)} · {nombreMetodo(parcial.metodo_pago)}</span>
+              </div>
+              <p className="text-xs text-emerald-700 mt-0.5">
+                {parcial.items.map(i => `${i.cantidad}x ${(pedido.items || []).find(it => it.id === i.item_id)?.producto?.nombre || 'Producto'}`).join(', ')}
+              </p>
+              {anulando?.pagoId === parcial.pago_id ? (
+                <div className="mt-2 flex gap-2">
+                  <input
+                    value={anulando.motivo}
+                    onChange={e => setAnulando({ ...anulando, motivo: e.target.value })}
+                    placeholder="Motivo de la anulación"
+                    className="flex-1 min-w-0 border border-slate-200 rounded-lg px-2 py-1.5 text-xs outline-none focus:border-amber-400 bg-white"
+                  />
+                  <button type="button" onClick={anular} disabled={!anulando.motivo.trim()} className="px-2 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-40">Anular</button>
+                  <button type="button" onClick={() => setAnulando(null)} className="px-2 py-1.5 text-xs text-slate-500">Cancelar</button>
+                </div>
+              ) : (
+                <button type="button" onClick={() => { setError(''); setAnulando({ pagoId: parcial.pago_id, motivo: '' }); }} className="mt-1 flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-600">
+                  <Undo2 size={12} />Anular este pago
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {porPagar.length > 0 && (
+        <>
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 mb-1">¿Quién paga?</label>
+            <input
+              value={persona}
+              onChange={e => setPersona(e.target.value)}
+              placeholder={nombrePorDefecto}
+              className="w-full border border-slate-200 rounded-xl px-3 py-2 text-sm outline-none focus:border-amber-400"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <p className="text-xs font-semibold text-slate-500">Lo que paga {persona.trim() || nombrePorDefecto}</p>
+              <button type="button" onClick={todoLoQueFalta} className="text-xs font-medium text-amber-700 hover:text-amber-800">Todo lo que falta</button>
+            </div>
+            <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
+              {(pedido.items || []).filter(item => item.estado !== 'cancelado').map(item => {
+                const pagadas = unidadesPagadas(pedido, item.id);
+                const libres = item.cantidad - pagadas;
+                const elegido = seleccion[item.id] || 0;
+                const unidad = item.cantidad > 0 ? item.subtotal / item.cantidad : 0;
+                if (libres <= 0) {
+                  return (
+                    <div key={item.id} className="flex items-center gap-2 px-3 py-2 text-sm text-slate-400">
+                      <Lock size={14} className="shrink-0" />
+                      <span className="flex-1 line-through">{item.cantidad}x {item.producto?.nombre}</span>
+                      <span className="text-xs">Pagado</span>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={item.id} className={`flex items-center gap-2 px-3 py-2 text-sm ${elegido > 0 ? 'bg-amber-50' : ''}`}>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-slate-800 truncate">{item.producto?.nombre}</p>
+                      <p className="text-xs text-slate-500">
+                        {pesos(unidad)} c/u · {libres === item.cantidad ? `${libres} sin pagar` : `quedan ${libres} de ${item.cantidad}`}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button type="button" aria-label={`Sacar un ${item.producto?.nombre}`} onClick={() => cambiar(item.id, -1, libres)} disabled={elegido === 0} className="w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-slate-600 disabled:opacity-30"><Minus size={14} /></button>
+                      <span className="w-6 text-center font-semibold text-slate-800">{elegido}</span>
+                      <button type="button" aria-label={`Sumar un ${item.producto?.nombre}`} onClick={() => cambiar(item.id, 1, libres)} disabled={elegido >= libres} className="w-8 h-8 rounded-lg border border-slate-200 flex items-center justify-center text-slate-600 disabled:opacity-30"><Plus size={14} /></button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <p className="text-xs font-semibold text-slate-500 mb-1.5">Cómo paga</p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {metodos.map(m => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => { setMetodo(m.id); setDescuentoManual(null); setPctTexto(null); setError(''); }}
+                  className={`py-2 rounded-xl border-2 text-sm font-medium ${metodo === m.id ? 'border-amber-400 bg-amber-50 text-amber-800' : 'border-slate-100 bg-slate-50 text-slate-500'}`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {metodo === 'mixto' && (
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                {(['efectivo', 'transferencia', 'debito', 'credito'] as const).map(medio => (
+                  <label key={medio} className="text-xs text-slate-500">
+                    {nombreMetodo(medio)}
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      value={reparto[medio]}
+                      onChange={e => setReparto({ ...reparto, [medio]: e.target.value })}
+                      className="mt-0.5 w-full border border-slate-200 rounded-lg px-2 py-1.5 text-sm text-slate-800 outline-none focus:border-amber-400"
+                      placeholder="0"
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <span className="text-sm text-slate-600 w-20">Descuento</span>
+              <div className="relative w-20 shrink-0">
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  aria-label="Descuento de esta persona en porcentaje"
+                  value={pctTexto ?? (descuento > 0 && subtotal > 0 ? String(Math.round((descuento / subtotal) * 1000) / 10) : '')}
+                  onChange={e => {
+                    const pct = Math.min(100, Math.max(0, parseFloat(e.target.value) || 0));
+                    setPctTexto(e.target.value);
+                    setDescuentoManual(Math.round(subtotal * pct) / 100);
+                  }}
+                  onBlur={() => setPctTexto(null)}
+                  className="w-full border border-slate-200 rounded-lg pl-2 pr-6 py-1.5 text-sm outline-none focus:border-amber-400"
+                  placeholder="0"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">%</span>
+              </div>
+              <div className="relative flex-1">
+                <span className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none">$</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  aria-label="Descuento de esta persona en pesos"
+                  value={descuento || ''}
+                  onChange={e => { setPctTexto(null); setDescuentoManual(Math.max(0, parseFloat(e.target.value) || 0)); }}
+                  className="w-full border border-slate-200 rounded-lg pl-5 pr-2 py-1.5 text-sm outline-none focus:border-amber-400"
+                  placeholder="0"
+                />
+              </div>
+            </div>
+            {lista && ajusteLista > 0 && (
+              <p className="text-xs text-emerald-700">
+                Lista {lista.nombre}: {listaEsRecargo ? 'recargo' : 'descuento'} de {pesos(ajusteLista)} sobre lo de esta persona.
+              </p>
+            )}
+            {metodo === 'efectivo' && (
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-slate-600 w-20">Entrega</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  value={recibido}
+                  onChange={e => setRecibido(e.target.value)}
+                  placeholder="Opcional, para el vuelto"
+                  className="flex-1 border border-slate-200 rounded-lg px-2 py-1.5 text-sm outline-none focus:border-amber-400"
+                />
+                {vuelto > 0 && <span className="text-sm font-semibold text-emerald-600 whitespace-nowrap">Vuelto {pesos(vuelto)}</span>}
+              </div>
+            )}
+          </div>
+
+          {error && <p role="alert" className="rounded-xl border border-red-100 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+
+          <button
+            type="button"
+            onClick={cobrar}
+            disabled={guardando || elegidas.length === 0}
+            className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 py-3 text-sm font-semibold text-white"
+          >
+            {elegidas.length === 0
+              ? 'Elegí los productos de esta persona'
+              : `Cobrar ${pesos(total)} a ${persona.trim() || nombrePorDefecto}`}
+          </button>
+          {elegidas.length > 0 && (
+            <p className="text-center text-xs text-slate-500">
+              {Math.abs(falta - subtotal) < 0.01
+                ? 'Es lo último que falta: con este pago se cierra la mesa.'
+                : `Después falta cobrar ${pesos(Math.max(0, falta - subtotal))}. La mesa sigue abierta.`}
+            </p>
+          )}
+        </>
+      )}
+      {porPagar.length === 0 && error && <p role="alert" className="rounded-xl border border-red-100 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+    </div>
+  );
+}
