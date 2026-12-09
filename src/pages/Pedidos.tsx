@@ -22,6 +22,7 @@ import {
   estadoCobroConfig, itemSinEnviar, itemsSinEnviar, liberarComandaVacia, nombreMedio, seReabrioSinAnular, unirComandas, nuevaSolicitud, puedeAnularItems, puedeCambiarPrecio, type Actor,
 } from '../lib/cobroComanda';
 import SolicitarCobro from '../components/SolicitarCobro';
+import { nuevaSolicitudDividida, type PersonaDivision } from '../lib/pagosParciales';
 import { imprimirCuentaMesa } from '../lib/cuentaMesa';
 import PedirMotivo from '../components/PedirMotivo';
 
@@ -329,6 +330,18 @@ export default function Pedidos() {
     cobroEnProceso.current = true;
     setEnviandoCobro(true);
     const error = guardarCobro(pedido => nuevaSolicitud(pedido, metodo, actor, undefined, reparto));
+    cobroEnProceso.current = false;
+    setEnviandoCobro(false);
+    setCobroError(error);
+    if (!error) setVerCobro(false);
+  };
+
+  /** Cuenta dividida: cada persona con lo suyo. Caja la recibe armada y cobra a cada una. */
+  const solicitarCobroDividido = (personas: PersonaDivision[]) => {
+    if (cobroEnProceso.current) return;
+    cobroEnProceso.current = true;
+    setEnviandoCobro(true);
+    const error = guardarCobro(pedido => nuevaSolicitudDividida(pedido, personas, actor));
     cobroEnProceso.current = false;
     setEnviandoCobro(false);
     setCobroError(error);
@@ -673,8 +686,21 @@ export default function Pedidos() {
                     <div role="status" className={`mt-3 rounded-xl border p-3 text-sm ${estadoCobroConfig[estado].clase}`}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="font-semibold">{estadoCobroConfig[estado].label}</p>
-                        <p className="text-xs opacity-80">{nombreMedio(solicitud.metodo_pago)} · ${solicitud.total.toLocaleString('es-AR')} · {hora}</p>
+                        <p className="text-xs opacity-80">{solicitud.division?.length ? 'Cuenta dividida' : nombreMedio(solicitud.metodo_pago)} · ${solicitud.total.toLocaleString('es-AR')} · {hora}</p>
                       </div>
+                      {Boolean(solicitud.division?.length) && estado !== 'rechazada' && (
+                        <ul className="mt-2 space-y-1 rounded-lg bg-white/60 p-2 text-xs">
+                          {solicitud.division!.map(parte => {
+                            const pago = (selectedPedido.pagos_parciales || []).find(p => p.propuesta_id === parte.id);
+                            return (
+                              <li key={parte.id} className="flex items-center justify-between gap-2">
+                                <span className="font-medium">{pago ? '✓ ' : ''}{parte.persona}</span>
+                                <span>{pago ? `Pagó $${pago.total.toLocaleString('es-AR')}` : `$${parte.subtotal.toLocaleString('es-AR')} · ${nombreMedio(parte.metodo_pago)}`}</span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                       {estado === 'solicitado' && <p className="mt-1 text-xs">Caja ya lo tiene. Hasta que lo resuelva, la comanda no se puede modificar.</p>}
                       {estado === 'ticket_emitido' && <p className="mt-1 text-xs">Caja imprimió el ticket{solicitud.ticket_por_nombre ? ` (${solicitud.ticket_por_nombre})` : ''}. Pasá a buscarlo y cobrale al cliente.</p>}
                       {estado === 'rechazada' && (
@@ -1161,6 +1187,7 @@ export default function Pedidos() {
           error={cobroError}
           onCerrar={() => setVerCobro(false)}
           onConfirmar={solicitarCobro}
+          onConfirmarDividido={solicitarCobroDividido}
         />
       )}
 

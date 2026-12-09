@@ -1,11 +1,14 @@
 import { useMemo, useState } from 'react';
-import { Check, Lock, Minus, Plus, Undo2, Users } from 'lucide-react';
-import type { ListaPrecio, MetodoPago, Pago, Pedido, UnidadesPagadas } from '../lib/types';
+import { Check, ClipboardList, Lock, Minus, Plus, Undo2, Users } from 'lucide-react';
+import type { ListaPrecio, MetodoPago, Pago, Pedido, PropuestaDivision, UnidadesPagadas } from '../lib/types';
 import type { Actor } from '../lib/cobroComanda';
 import { calcularAjusteLista } from '../lib/listasPreciosStore';
 import {
   anularPagoParcial,
+  divisionEnCaja,
   itemsPorPagar,
+  propuestasPendientes,
+  seleccionDePropuesta,
   pedidoDeSeleccion,
   registrarPagoParcial,
   subtotalSeleccion,
@@ -24,6 +27,10 @@ const metodos: { id: Exclude<MetodoPago, 'tarjeta'>; label: string }[] = [
   { id: 'mercado_pago', label: 'Mercado Pago' },
   { id: 'mixto', label: 'Mixto' },
 ];
+const seleccionComoMapa = (pedido: Pedido, propuesta?: PropuestaDivision): Record<string, number> =>
+  propuesta ? Object.fromEntries(seleccionDePropuesta(pedido, propuesta).map(i => [i.item_id, i.cantidad])) : {};
+const metodoDe = (propuesta?: PropuestaDivision): Exclude<MetodoPago, 'tarjeta'> =>
+  propuesta && propuesta.metodo_pago !== 'tarjeta' ? propuesta.metodo_pago : 'efectivo';
 const nombreMetodo = (m: MetodoPago) => metodos.find(x => x.id === m)?.label || (m === 'tarjeta' ? 'Tarjeta' : m);
 
 interface Props {
@@ -47,9 +54,14 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
   const parciales = pedido.pagos_parciales || [];
   const porPagar = itemsPorPagar(pedido);
   const falta = totalPorPagar(pedido);
-  const [persona, setPersona] = useState('');
-  const [seleccion, setSeleccion] = useState<Record<string, number>>({});
-  const [metodo, setMetodo] = useState<Exclude<MetodoPago, 'tarjeta'>>('efectivo');
+  const division = divisionEnCaja(pedido);
+  const pendientes = propuestasPendientes(pedido);
+  // Si la moza dividió la cuenta, arranca con su primera persona cargada.
+  const [inicial] = useState(() => pendientes[0]);
+  const [propuestaId, setPropuestaId] = useState<string | undefined>(inicial?.id);
+  const [persona, setPersona] = useState(inicial?.persona || '');
+  const [seleccion, setSeleccion] = useState<Record<string, number>>(() => seleccionComoMapa(pedido, inicial));
+  const [metodo, setMetodo] = useState<Exclude<MetodoPago, 'tarjeta'>>(() => metodoDe(inicial));
   const [descuentoManual, setDescuentoManual] = useState<number | null>(null);
   const [pctTexto, setPctTexto] = useState<string | null>(null);
   const [recibido, setRecibido] = useState('');
@@ -85,7 +97,20 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
     setError('');
     setSeleccion(Object.fromEntries(porPagar.map(({ item, libres }) => [item.id, libres])));
   };
+  /** Carga lo que anotó la moza para esa persona; la cajera lo puede cambiar antes de cobrar. */
+  const cargarPropuesta = (propuesta: PropuestaDivision | undefined, base: Pedido = pedido) => {
+    setPropuestaId(propuesta?.id);
+    setPersona(propuesta?.persona || '');
+    setSeleccion(seleccionComoMapa(base, propuesta));
+    setMetodo(metodoDe(propuesta));
+    setDescuentoManual(null);
+    setPctTexto(null);
+    setRecibido('');
+    setReparto({ efectivo: '', transferencia: '', debito: '', credito: '' });
+    setError('');
+  };
   const limpiar = () => {
+    setPropuestaId(undefined);
     setPersona('');
     setSeleccion({});
     setMetodo('efectivo');
@@ -113,11 +138,15 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
         recargo,
         lista_precio: lista && ajusteLista > 0 ? { id: lista.id, nombre: lista.nombre } : undefined,
         efectivo_recibido: metodo === 'efectivo' && recibido.trim() !== '' ? Number(recibido) : undefined,
+        propuesta_id: propuestaId,
         cajaId,
         cajero_id: cajeroId,
         actor,
       });
-      limpiar();
+      // Sigue con la próxima persona que anotó la moza, si queda alguna.
+      const siguiente = actualizado.estado === 'cobrado' ? undefined : propuestasPendientes(actualizado)[0];
+      if (siguiente) cargarPropuesta(siguiente, actualizado);
+      else limpiar();
       onCobrado(pago, actualizado, cerrado);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudo cobrar esta parte.');
@@ -143,7 +172,7 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-3">
         <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-700"><Users size={16} />Dividir cuenta</h4>
-        {parciales.length === 0 && (
+        {parciales.length === 0 && division.length === 0 && (
           <button type="button" onClick={onSalir} className="text-xs font-medium text-slate-500 hover:text-slate-800">
             Cobrar todo junto
           </button>
@@ -190,6 +219,37 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {pendientes.length > 0 && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50 p-3">
+          <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-blue-800">
+            <ClipboardList size={14} />La moza dividió la cuenta · {pendientes.length === 1 ? 'falta 1 persona' : `faltan ${pendientes.length} personas`}
+          </p>
+          <div className="space-y-1.5">
+            {pendientes.map(propuesta => {
+              const cargada = propuesta.id === propuestaId;
+              return (
+                <button
+                  key={propuesta.id}
+                  type="button"
+                  aria-pressed={cargada}
+                  onClick={() => cargarPropuesta(propuesta)}
+                  className={`w-full rounded-lg border px-3 py-2 text-left text-sm ${cargada ? 'border-blue-400 bg-white shadow-sm' : 'border-blue-100 bg-white/60 hover:bg-white'}`}
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800">{propuesta.persona}</span>
+                    <span className="text-slate-700">{pesos(subtotalSeleccion(pedido, seleccionDePropuesta(pedido, propuesta)))} · {nombreMetodo(propuesta.metodo_pago)}</span>
+                  </span>
+                  <span className="mt-0.5 block text-xs text-slate-500">
+                    {propuesta.items.map(i => `${i.cantidad}x ${(pedido.items || []).find(it => it.id === i.item_id)?.producto?.nombre || 'Producto'}`).join(', ')}
+                  </span>
+                  <span className={`mt-1 block text-xs font-semibold ${cargada ? 'text-blue-700' : 'text-slate-500'}`}>{cargada ? 'Cargada abajo: revisá y cobrá' : 'Tocá para cargarla'}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

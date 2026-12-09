@@ -10,7 +10,8 @@ const compiled = await build({
     contents: `export * from './src/lib/pagosParciales';
       export { bloqueoItemPagado, corregirItemPendiente, anularItem, cambiarPrecioItem } from './src/lib/cobroComanda';
       export { resolverConflicto } from './src/lib/sync/conflictos';
-      export { cuentaCajaDiaId, cuentaBancoId } from './src/lib/finance';`,
+      export { cuentaCajaDiaId, cuentaBancoId } from './src/lib/finance';
+      export { dayKey } from './src/lib/fechas';`,
     resolveDir: process.cwd(),
   },
   bundle: true, platform: 'node', format: 'cjs', write: false, define: { 'import.meta.env': '{}' },
@@ -24,7 +25,8 @@ const api = mod.exports;
 let storage;
 const put = (key, value) => storage.set(`restaurant-${key}`, JSON.stringify(value));
 const get = key => JSON.parse(storage.get(`restaurant-${key}`) || '[]');
-const hoy = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
+// El día del negocio (de madrugada sigue siendo el de ayer), igual que el sistema.
+const hoy = api.dayKey(new Date().toISOString());
 const cajera = { id: 'u1', nombre: 'Caro', rol: 'cajero' };
 
 const producto = (id, nombre, receta = []) => ({ id, nombre, precio_venta: 0, receta });
@@ -175,4 +177,64 @@ test('dos cajeros cobran partes de la misma mesa en dos equipos: al juntar no se
   const anulado = { ...conAmbos, pagos_parciales: [parcial('pago-b', 'Ana', 'light')] };
   const { valor } = api.resolverConflicto('restaurant-demo-pedidos', anulado, { ...conAmbos, mesa: { numero: 6 } }, conAmbos);
   assert.deepEqual(valor.pagos_parciales.map(p => p.pago_id), ['pago-b']);
+});
+
+// ---------- La moza divide la cuenta al pedir el cobro ----------
+
+const moza = { id: 'u2', nombre: 'Flor', rol: 'mozo' };
+const personas = () => [
+  { persona: 'Pablo', items: [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 1 }], metodo_pago: 'efectivo' },
+  { persona: 'Ana', items: [{ item_id: 'light', cantidad: 1 }], metodo_pago: 'debito' },
+  { persona: '', items: [{ item_id: 'coca', cantidad: 1 }, { item_id: 'pizza', cantidad: 1 }], metodo_pago: 'transferencia' },
+];
+
+test('la moza manda la cuenta dividida: caja la recibe con cada persona, su parte y su medio', () => {
+  const p = api.nuevaSolicitudDividida(pedido(), personas(), moza);
+  const s = p.solicitud_cobro;
+  assert.equal(s.estado, 'solicitado');
+  assert.equal(s.metodo_pago, 'mixto');
+  assert.equal(s.total, 34000);
+  assert.deepEqual(s.division.map(d => [d.persona, d.subtotal, d.metodo_pago]), [
+    ['Pablo', 14000, 'efectivo'], ['Ana', 8000, 'debito'], ['Persona 3', 12000, 'transferencia'],
+  ]);
+  assert.equal(p.historial.at(-1).tipo, 'cobro_solicitado');
+  assert.match(p.historial.at(-1).detalle, /Cuenta dividida: Pablo \$14\.000 Efectivo/);
+  assert.equal(api.propuestasPendientes(p).length, 3);
+});
+
+test('no deja mandar una división incompleta o pasada', () => {
+  const base = personas();
+  assert.match(api.errorDivision(pedido(), base.slice(0, 2)), /Falta decir quién paga: 1x Coca-Cola, 1x Pizza/);
+  assert.match(api.errorDivision(pedido(), [{ ...base[0], items: [{ item_id: 'coca', cantidad: 3 }] }, base[1]]), /Coca-Cola: hay 2 y anotaste 3/);
+  assert.match(api.errorDivision(pedido(), [base[0], { ...base[1], metodo_pago: null }, base[2]]), /Elegí cómo paga Ana/);
+  assert.match(api.errorDivision(pedido(), [...base, { persona: 'Juan', items: [], metodo_pago: 'efectivo' }]), /Juan no tiene productos/);
+  assert.match(api.errorDivision(pedido(), [{ persona: 'Todo', items: pedido().items.map(i => ({ item_id: i.id, cantidad: i.cantidad })), metodo_pago: 'efectivo' }]), /dos personas/);
+  assert.equal(api.errorDivision(pedido(), base), null);
+  assert.throws(() => api.nuevaSolicitudDividida(pedido(), base.slice(0, 2), moza), /Falta decir quién paga/);
+});
+
+test('caja cobra cada persona de la división; si anula un pago, esa persona vuelve a quedar pendiente', () => {
+  put('demo-pedidos', [api.nuevaSolicitudDividida(pedido(), personas(), moza)]);
+  const [pablo, ana, lu] = pedidoGuardado().solicitud_cobro.division;
+  assert.deepEqual(api.seleccionDePropuesta(pedidoGuardado(), pablo), pablo.items);
+  const { pago } = cobrar(pablo.persona, pablo.items, 'efectivo', { propuesta_id: pablo.id });
+  assert.deepEqual(api.propuestasPendientes(pedidoGuardado()).map(d => d.persona), ['Ana', 'Persona 3']);
+  api.anularPagoParcial(get('pagos').find(x => x.id === pago.id), cajera, 'se equivocó de medio');
+  assert.deepEqual(api.propuestasPendientes(pedidoGuardado()).map(d => d.persona), ['Pablo', 'Ana', 'Persona 3']);
+  cobrar(pablo.persona, pablo.items, 'debito', { propuesta_id: pablo.id });
+  cobrar(ana.persona, ana.items, 'debito', { propuesta_id: ana.id });
+  const { cerrado, pedido: final } = cobrar(lu.persona, lu.items, 'transferencia', { propuesta_id: lu.id });
+  assert.equal(cerrado, true);
+  assert.equal(final.solicitud_cobro.estado, 'pagada');
+  assert.equal(api.propuestasPendientes(final).length, 0);
+  assert.equal(caja().total_ventas, 34000);
+});
+
+test('si caja ya cobró algo distinto, la parte de la moza se ajusta a lo que queda', () => {
+  put('demo-pedidos', [api.nuevaSolicitudDividida(pedido(), personas(), moza)]);
+  // Alguien pagó las dos Coca-Cola sin seguir la división.
+  cobrar('Otro', [{ item_id: 'coca', cantidad: 2 }]);
+  const [pablo, , lu] = pedidoGuardado().solicitud_cobro.division;
+  assert.deepEqual(api.seleccionDePropuesta(pedidoGuardado(), pablo), [{ item_id: 'avocado', cantidad: 1 }]);
+  assert.deepEqual(api.seleccionDePropuesta(pedidoGuardado(), lu), [{ item_id: 'pizza', cantidad: 1 }]);
 });
