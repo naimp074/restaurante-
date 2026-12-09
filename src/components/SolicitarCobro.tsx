@@ -39,8 +39,8 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
   const [personas, setPersonas] = useState<PersonaDivision[]>(() => [nuevaPersona(), nuevaPersona()]);
   const [activa, setActiva] = useState(0);
   const problemaDivision = dividir ? errorDivision(pedido, personas) : null;
-  // Para dividir hacen falta por lo menos dos unidades (dos productos, o 2 de lo mismo).
-  const sePuedeDividir = itemsPorPagar(pedido).reduce((suma, f) => suma + f.libres, 0) >= 2;
+  // Se puede dividir aunque haya un solo producto: se comparte (media pizza cada uno).
+  const sePuedeDividir = itemsPorPagar(pedido).length > 0;
   const [metodo, setMetodo] = useState<MetodoPago | null>(null);
   const [montos, setMontos] = useState<Montos>(sinMontos);
   const items = (pedido.items || []).filter(item => item.estado !== 'cancelado');

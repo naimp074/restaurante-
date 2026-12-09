@@ -10,6 +10,7 @@ import { etiquetaPedido } from './pedidosCanal';
 import { dayKey } from './fechas';
 import { nuevoId } from './ids';
 import { withStoreTransaction } from './storeSync';
+import { textoCantidad } from './cantidades';
 
 /*
  * Cuenta dividida: cada persona paga los productos que eligió, con su medio de pago, su descuento y
@@ -36,26 +37,45 @@ const cerrada = (pedido: Pedido) => pedido.estado === 'cobrado' || pedido.estado
 
 export const tienePagosParciales = (pedido: Pedido) => (pedido.pagos_parciales || []).length > 0;
 
-/** Cuántas unidades de ese producto ya pagó alguien. */
+/*
+ * Un producto se puede compartir: media pizza cada uno, o un tercio entre tres. Las cantidades pueden ser
+ * fracciones. Para que no queden restos por redondeo, una fracción menor a CASI_NADA (una millonésima) cuenta como cero, y
+ * quien paga lo último de un producto paga lo que falta de ese producto (así los centavos suman justo).
+ */
+export const CASI_NADA = 0.000001;
+const unidades = (n: number) => Math.round(n * 1e9) / 1e9;
+
+/** Cuántas unidades de ese producto ya pagó alguien (puede ser una fracción). */
 export const unidadesPagadas = (pedido: Pedido, itemId: string) =>
-  (pedido.pagos_parciales || []).reduce(
+  unidades((pedido.pagos_parciales || []).reduce(
     (suma, parcial) => suma + parcial.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0),
     0,
-  );
+  ));
 
 /** Precio de una unidad (con sus opciones), tal como está en la comanda. */
 export const precioUnidad = (item: PedidoItem) => (item.cantidad > 0 ? item.subtotal / item.cantidad : 0);
 
-/** Los productos con unidades que todavía nadie pagó. */
+/** Los productos con unidades (o partes) que todavía nadie pagó. */
 export const itemsPorPagar = (pedido: Pedido) =>
   (pedido.items || [])
     .filter(activo)
-    .map(item => ({ item, libres: item.cantidad - unidadesPagadas(pedido, item.id) }))
-    .filter(fila => fila.libres > 0);
+    .map(item => ({ item, libres: unidades(item.cantidad - unidadesPagadas(pedido, item.id)) }))
+    .filter(fila => fila.libres > CASI_NADA);
 
-/** Lo que falta cobrar de la mesa (sin descuentos de las partes que faltan). */
-export const totalPorPagar = (pedido: Pedido) =>
-  redondear(itemsPorPagar(pedido).reduce((suma, { item, libres }) => suma + libres * precioUnidad(item), 0));
+/** Lo que vale todo lo que se pidió (sin descuentos). */
+const totalItems = (pedido: Pedido) => (pedido.items || []).filter(activo).reduce((suma, item) => suma + item.subtotal, 0);
+
+/** Lo que falta cobrar de la mesa (sin descuentos de las partes que faltan): lo pedido menos lo que ya pagaron. */
+export const totalPorPagar = (pedido: Pedido) => {
+  if (!itemsPorPagar(pedido).length) return 0;
+  const pagado = (pedido.pagos_parciales || []).reduce((suma, parcial) => suma + parcial.subtotal, 0);
+  return Math.max(0, redondear(totalItems(pedido) - pagado));
+};
+
+/** Si con esa selección se lleva todo lo que queda de la mesa. */
+const llevaTodo = (pedido: Pedido, seleccion: UnidadesPagadas[]) =>
+  itemsPorPagar(pedido).every(({ item, libres }) =>
+    seleccion.filter(sel => sel.item_id === item.id).reduce((s, sel) => s + sel.cantidad, 0) >= libres - CASI_NADA);
 
 /** Lo que ya se cobró de la mesa. */
 export const totalPagadoParcial = (pedido: Pedido) =>
@@ -64,39 +84,65 @@ export const totalPagadoParcial = (pedido: Pedido) =>
 /** Si un producto ya tiene unidades pagadas: no se puede corregir ni anular. */
 export const itemConPagos = (pedido: Pedido, itemId: string) => unidadesPagadas(pedido, itemId) > 0;
 
-/** Lo que suman esas unidades. */
-export const subtotalSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]) =>
-  redondear(seleccion.reduce((suma, sel) => {
+/**
+ * Lo que suman esas unidades. Se redondea una sola vez por persona, y quien paga lo último de la mesa
+ * paga justo lo que falta: así las partes siempre suman lo que vale la mesa, al centavo.
+ */
+export const subtotalSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]) => {
+  const elegidas = seleccion.filter(sel => sel.cantidad > CASI_NADA);
+  if (!elegidas.length) return 0;
+  if (llevaTodo(pedido, elegidas)) return totalPorPagar(pedido);
+  return redondear(elegidas.reduce((suma, sel) => {
     const item = (pedido.items || []).find(i => i.id === sel.item_id);
     return suma + (item ? sel.cantidad * precioUnidad(item) : 0);
   }, 0));
+};
 
 /**
  * La comanda con solo los productos de esa persona: para el ticket, la factura y la lista de precios.
+ * El último renglón absorbe el centavo de redondeo, para que el ticket sume lo que paga.
  */
 export const pedidoDeSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]): Pedido => {
-  const items = seleccion
-    .filter(sel => sel.cantidad > 0)
+  const elegidas = seleccion.filter(sel => sel.cantidad > CASI_NADA);
+  const items = elegidas
     .map(sel => {
       const item = (pedido.items || []).find(i => i.id === sel.item_id);
       return item ? { ...item, cantidad: sel.cantidad, subtotal: redondear(sel.cantidad * precioUnidad(item)) } : null;
     })
     .filter((item): item is PedidoItem => Boolean(item));
-  const subtotal = redondear(items.reduce((suma, item) => suma + item.subtotal, 0));
+  const subtotal = subtotalSeleccion(pedido, elegidas);
+  const diferencia = redondear(subtotal - items.reduce((suma, item) => suma + item.subtotal, 0));
+  if (items.length && diferencia !== 0) {
+    const ultimo = items[items.length - 1];
+    items[items.length - 1] = { ...ultimo, subtotal: redondear(ultimo.subtotal + diferencia) };
+  }
   return { ...pedido, items, subtotal, descuento: 0, recargo: 0, total: subtotal };
 };
 
-/** Que lo elegido exista, sea de unidades enteras y no esté pagado por otro. */
+/** Si se lleva casi todo lo que queda de un producto, se lleva todo (evita restos por redondeo). */
+const ajustarSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]): UnidadesPagadas[] =>
+  seleccion
+    .filter(sel => sel.cantidad > CASI_NADA)
+    .map(sel => {
+      const item = (pedido.items || []).find(i => i.id === sel.item_id);
+      const libres = item ? unidades(item.cantidad - unidadesPagadas(pedido, item.id)) : 0;
+      const cantidad = Math.abs(sel.cantidad - libres) <= CASI_NADA ? libres : unidades(sel.cantidad);
+      return { item_id: sel.item_id, cantidad };
+    });
+
+export { textoCantidad, cantidadYProducto } from './cantidades';
+
+/** Que lo elegido exista, no sea negativo y no esté pagado por otro. */
 export const validarSeleccion = (pedido: Pedido, seleccion: UnidadesPagadas[]) => {
-  const elegidas = seleccion.filter(sel => sel.cantidad > 0);
+  const elegidas = seleccion.filter(sel => sel.cantidad > CASI_NADA);
   if (!elegidas.length) throw new Error('Elegí al menos un producto para esta persona.');
   elegidas.forEach(sel => {
     const item = (pedido.items || []).find(i => i.id === sel.item_id && activo(i));
     if (!item) throw new Error('Uno de los productos ya no está en la comanda.');
-    if (!Number.isInteger(sel.cantidad)) throw new Error('Se divide por unidades enteras.');
-    const libres = item.cantidad - unidadesPagadas(pedido, item.id);
-    if (sel.cantidad > libres) {
-      throw new Error(`${item.producto?.nombre || 'Un producto'}: quedan ${libres} sin pagar y elegiste ${sel.cantidad}.`);
+    if (!Number.isFinite(sel.cantidad)) throw new Error('Revisá las cantidades.');
+    const libres = unidades(item.cantidad - unidadesPagadas(pedido, item.id));
+    if (sel.cantidad > libres + CASI_NADA) {
+      throw new Error(`${item.producto?.nombre || 'Un producto'}: quedan ${textoCantidad(libres)} sin pagar y elegiste ${textoCantidad(sel.cantidad)}.`);
     }
   });
 };
@@ -173,7 +219,7 @@ export const registrarPagoParcial = (datos: DatosPagoParcial): { pago: Pago; ped
     if (!caja) throw new Error('La caja ya está cerrada.');
     validarSeleccion(pedido, datos.seleccion);
 
-    const seleccion = datos.seleccion.filter(sel => sel.cantidad > 0).map(sel => ({ item_id: sel.item_id, cantidad: sel.cantidad }));
+    const seleccion = ajustarSeleccion(pedido, datos.seleccion);
     const subtotal = subtotalSeleccion(pedido, seleccion);
     const descuento = redondear(datos.descuento || 0);
     const recargo = redondear(datos.recargo || 0);
@@ -224,7 +270,7 @@ export const registrarPagoParcial = (datos: DatosPagoParcial): { pago: Pago; ped
       { ...pedido, pagos_parciales: [...(pedido.pagos_parciales || []), parcial], updated_at: at },
       datos.actor,
       'pago_parcial',
-      `${persona} pagó ${pesos(total)} en ${nombresMetodo[datos.metodo_pago]} (${seleccion.reduce((s, i) => s + i.cantidad, 0)} productos)`,
+      `${persona} pagó ${pesos(total)} en ${nombresMetodo[datos.metodo_pago]} (${seleccion.map(i => `${textoCantidad(i.cantidad)} ${(pedido.items || []).find(it => it.id === i.item_id)?.producto?.nombre || 'Producto'}`).join(', ')})`,
       at,
     );
 
@@ -354,36 +400,36 @@ export const nuevaPersona = (): PersonaDivision => ({ persona: '', items: [], me
 
 /** Unidades de cada producto que ya anotó alguna persona de la división. */
 export const unidadesAsignadas = (personas: Pick<PersonaDivision, 'items'>[], itemId: string) =>
-  personas.reduce((suma, p) => suma + p.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0), 0);
+  unidades(personas.reduce((suma, p) => suma + p.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0), 0));
 
 /** Lo que todavía nadie anotó (ni pagó). */
 export const sinAsignar = (pedido: Pedido, personas: Pick<PersonaDivision, 'items'>[]) =>
   itemsPorPagar(pedido)
-    .map(({ item, libres }) => ({ item, libres: libres - unidadesAsignadas(personas, item.id) }))
-    .filter(fila => fila.libres > 0);
+    .map(({ item, libres }) => ({ item, libres: unidades(libres - unidadesAsignadas(personas, item.id)) }))
+    .filter(fila => fila.libres > CASI_NADA);
 
 /** Qué falta para poder mandar la división a caja, o null si está lista. */
 export const errorDivision = (pedido: Pedido, personas: PersonaDivision[]): string | null => {
-  const conProductos = personas.filter(p => p.items.some(i => i.cantidad > 0));
+  const conProductos = personas.filter(p => p.items.some(i => i.cantidad > CASI_NADA));
   if (conProductos.length < 2) return 'Para dividir tienen que pagar por lo menos dos personas.';
   for (const [indice, p] of personas.entries()) {
     const nombre = p.persona.trim() || `Persona ${indice + 1}`;
-    if (!p.items.some(i => i.cantidad > 0)) return `${nombre} no tiene productos. Elegíselos o sacala.`;
+    if (!p.items.some(i => i.cantidad > CASI_NADA)) return `${nombre} no tiene productos. Elegíselos o sacala.`;
     if (!p.metodo_pago) return `Elegí cómo paga ${nombre}.`;
     if (!mediosPorPersona.some(m => m.id === p.metodo_pago)) return `Elegí cómo paga ${nombre}.`;
-    if (p.items.some(i => !Number.isInteger(i.cantidad) || i.cantidad < 0)) return 'Se divide por unidades enteras.';
+    if (p.items.some(i => !Number.isFinite(i.cantidad) || i.cantidad < 0)) return 'Revisá las cantidades.';
   }
   for (const { item, libres } of itemsPorPagar(pedido)) {
     const asignadas = unidadesAsignadas(personas, item.id);
-    if (asignadas > libres) return `${item.producto?.nombre || 'Un producto'}: hay ${libres} y anotaste ${asignadas}.`;
+    if (asignadas > libres + CASI_NADA) return `${item.producto?.nombre || 'Un producto'}: hay ${textoCantidad(libres)} y anotaste ${textoCantidad(asignadas)}.`;
   }
   const libresIds = new Set(itemsPorPagar(pedido).map(f => f.item.id));
-  if (personas.some(p => p.items.some(i => i.cantidad > 0 && !libresIds.has(i.item_id)))) {
+  if (personas.some(p => p.items.some(i => i.cantidad > CASI_NADA && !libresIds.has(i.item_id)))) {
     return 'Uno de los productos ya no está en la comanda o ya se pagó.';
   }
   const faltan = sinAsignar(pedido, personas);
   if (faltan.length) {
-    return `Falta decir quién paga: ${faltan.map(f => `${f.libres}x ${f.item.producto?.nombre || 'Producto'}`).join(', ')}.`;
+    return `Falta decir quién paga: ${faltan.map(f => `${textoCantidad(f.libres)} ${f.item.producto?.nombre || 'Producto'}`).join(', ')}.`;
   }
   return null;
 };
@@ -405,16 +451,14 @@ export const nuevaSolicitudDividida = (
   const problema = errorDivision(pedido, personas);
   if (problema) throw new Error(problema);
 
-  const division: PropuestaDivision[] = personas.map((p, indice) => {
-    const items = p.items.filter(i => i.cantidad > 0).map(i => ({ item_id: i.item_id, cantidad: i.cantidad }));
-    return {
-      id: nuevoId('div'),
-      persona: p.persona.trim() || `Persona ${indice + 1}`,
-      items,
-      metodo_pago: p.metodo_pago as MetodoPago,
-      subtotal: subtotalSeleccion(pedido, items),
-    };
-  });
+  const subtotales = subtotalesDivision(pedido, personas);
+  const division: PropuestaDivision[] = personas.map((p, indice) => ({
+    id: nuevoId('div'),
+    persona: p.persona.trim() || `Persona ${indice + 1}`,
+    items: p.items.filter(i => i.cantidad > CASI_NADA).map(i => ({ item_id: i.item_id, cantidad: unidades(i.cantidad) })),
+    metodo_pago: p.metodo_pago as MetodoPago,
+    subtotal: subtotales[indice],
+  }));
   const medios = new Set(division.map(d => d.metodo_pago));
   const solicitud: SolicitudCobro = {
     id: nuevoId('sol'),
@@ -449,6 +493,62 @@ export const propuestasPendientes = (pedido: Pedido) => {
 export const seleccionDePropuesta = (pedido: Pedido, propuesta: PropuestaDivision): UnidadesPagadas[] => {
   const libres = new Map(itemsPorPagar(pedido).map(f => [f.item.id, f.libres]));
   return propuesta.items
-    .map(i => ({ item_id: i.item_id, cantidad: Math.min(i.cantidad, libres.get(i.item_id) || 0) }))
-    .filter(i => i.cantidad > 0);
+    .map(i => ({ item_id: i.item_id, cantidad: unidades(Math.min(i.cantidad, libres.get(i.item_id) || 0)) }))
+    .filter(i => i.cantidad > CASI_NADA);
+};
+
+/**
+ * Lo que paga cada persona de la división, en orden: como si caja las cobrara una tras otra.
+ * Así, si comparten un producto, los centavos suman justo lo que vale.
+ */
+export const subtotalesDivision = (pedido: Pedido, personas: Pick<PersonaDivision, 'items'>[]) => {
+  let simulado: Pedido = pedido;
+  return personas.map((p, indice) => {
+    const items = p.items.filter(i => i.cantidad > CASI_NADA);
+    const subtotal = subtotalSeleccion(simulado, items);
+    const parcial = { pago_id: `sim-${indice}`, persona: '', items, subtotal, descuento: 0, recargo: 0, total: subtotal, metodo_pago: 'efectivo' as MetodoPago, at: '' };
+    simulado = { ...simulado, pagos_parciales: [...(simulado.pagos_parciales || []), parcial] };
+    return subtotal;
+  });
+};
+
+/** Parte cada producto en n partes iguales: la última se lleva lo que sobre del redondeo. */
+const partes = (total: number, n: number) => {
+  const una = unidades(total / n);
+  return Array.from({ length: n }, (_, i) => (i === n - 1 ? unidades(total - una * (n - 1)) : una));
+};
+
+/**
+ * Partes iguales: todo lo que falta, dividido entre n personas (cada una lleva su parte de cada producto).
+ * Conserva el nombre y el medio de pago de las personas que ya estaban cargadas.
+ */
+export const repartirEnPartesIguales = (pedido: Pedido, n: number, actuales: PersonaDivision[] = []): PersonaDivision[] => {
+  const cuantas = Math.max(2, Math.floor(n));
+  const porItem = itemsPorPagar(pedido).map(({ item, libres }) => ({ item_id: item.id, cantidades: partes(libres, cuantas) }));
+  return Array.from({ length: cuantas }, (_, i) => ({
+    persona: actuales[i]?.persona || '',
+    metodo_pago: actuales[i]?.metodo_pago ?? null,
+    items: porItem.map(p => ({ item_id: p.item_id, cantidad: p.cantidades[i] })).filter(x => x.cantidad > CASI_NADA),
+  }));
+};
+
+/** Una unidad de un producto compartida entre esas personas (por ejemplo, una pizza entre dos: ½ cada una). */
+export const compartirUnidad = (personas: PersonaDivision[], itemId: string, entre: number[], cantidad = 1): PersonaDivision[] => {
+  if (entre.length < 2 || cantidad <= CASI_NADA) return personas;
+  const cantidades = partes(cantidad, entre.length);
+  return personas.map((p, indice) => {
+    const posicion = entre.indexOf(indice);
+    if (posicion === -1) return p;
+    const actual = p.items.find(i => i.item_id === itemId)?.cantidad || 0;
+    const resto = p.items.filter(i => i.item_id !== itemId);
+    return { ...p, items: [...resto, { item_id: itemId, cantidad: unidades(actual + cantidades[posicion]) }] };
+  });
+};
+
+/** Para caja: la parte que le toca a una persona si lo que falta se divide entre `faltan` personas. */
+export const parteIgualDeLoQueFalta = (pedido: Pedido, faltan: number): UnidadesPagadas[] => {
+  const n = Math.max(1, Math.floor(faltan));
+  return itemsPorPagar(pedido)
+    .map(({ item, libres }) => ({ item_id: item.id, cantidad: n === 1 ? libres : unidades(libres / n) }))
+    .filter(x => x.cantidad > CASI_NADA);
 };

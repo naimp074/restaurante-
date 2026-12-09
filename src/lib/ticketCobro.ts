@@ -5,6 +5,7 @@ import { nombreDelLocal } from './nombreLocal';
 import { abrirVentanaTicket } from './ticketFiscal';
 import { estiloSeccionTicket, htmlItemsPorSeccion } from './seccionesTicket';
 import { loadProductos } from './productosStore';
+import { cantidadYProducto } from './cantidades';
 
 const escapar = (texto: unknown) => String(texto ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -29,7 +30,7 @@ export const imprimirTicketCobro = (pago: Pago): boolean => {
     <div class="row"><span>Comprador</span><span>${escapar(pago.comprador_nombre || 'Consumidor final')}</span></div>
     <div class="row"><span>Método</span><span>${escapar(nombreMedio(pago.metodo_pago))}</span></div>
     <div class="line"></div>
-    ${htmlItemsPorSeccion(items, item => `<div class="row"><span>${escapar(`${item.cantidad}x ${item.producto?.nombre || 'Producto'}`)}</span><span>${dinero(item.subtotal)}</span></div>`, loadProductos())}
+    ${htmlItemsPorSeccion(items, item => `<div class="row"><span>${escapar(cantidadYProducto(item.cantidad, item.producto?.nombre || 'Producto'))}</span><span>${dinero(item.subtotal)}</span></div>`, loadProductos())}
     ${pago.descuento_aplicado > 0 ? `<div class="row"><span>Descuento</span><span>-${dinero(pago.descuento_aplicado)}</span></div>` : ''}
     ${pago.recargo_aplicado > 0 ? `<div class="row"><span>Recargo</span><span>${dinero(pago.recargo_aplicado)}</span></div>` : ''}
     <div class="grand-total">Total: ${dinero(pago.total_cobrado)}</div>

@@ -24,6 +24,7 @@ import { anularCobroRegistrado, aplicarEnComanda, marcarTicketSinArca } from '..
 import { anularPagoParcial } from '../lib/pagosParciales';
 import PedirMotivo from '../components/PedirMotivo';
 import type { Pago, Pedido } from '../lib/types';
+import { cantidadYProducto } from '../lib/cantidades';
 
 const estados: Record<EstadoComprobante, { label: string; color: string }> = {
   autorizado: { label: 'Autorizado', color: 'bg-emerald-100 text-emerald-700' },
@@ -43,7 +44,7 @@ const facturaDelPago = (pagoId: string, lista: ComprobanteFiscal[]) =>
 const cuando = (iso: string) => new Date(iso).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 const resumenItems = (pedido?: Pedido) =>
-  (pedido?.items || []).filter(item => item.estado !== 'cancelado').map(item => `${item.cantidad}x ${item.producto?.nombre || 'Producto'}`).join(', ');
+  (pedido?.items || []).filter(item => item.estado !== 'cancelado').map(item => cantidadYProducto(item.cantidad, item.producto?.nombre || 'Producto')).join(', ');
 
 type Vista = 'arca' | 'tickets';
 type Accion =
