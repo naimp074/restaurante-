@@ -166,6 +166,8 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
   const [selectedPedido, setSelectedPedido] = useState<Pedido | null>(null);
   const [metodoPago, setMetodoPago] = useState<MetodoPago>('efectivo');
   const [descuento, setDescuento] = useState(0);
+  /** Lo que se está escribiendo en "Descuento %" (null: se muestra el % que corresponde a los pesos). */
+  const [descuentoPctTexto, setDescuentoPctTexto] = useState<string | null>(null);
   const [recargo, setRecargo] = useState(0);
   const [montoEfectivo, setMontoEfectivo] = useState('');
   const [montoMixtoEfectivo, setMontoMixtoEfectivo] = useState('');
@@ -1800,17 +1802,46 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                   <span>${selectedPedido.subtotal.toLocaleString()}</span>
                 </div>
                 <div className="flex items-center gap-3">
-                  <label className="text-sm text-slate-600 w-24">Descuento $</label>
-                  <input
-                    type="number"
-                    value={descuento || ''}
-                    onChange={e => setDescuento(parseFloat(e.target.value) || 0)}
-                    disabled={Boolean(fijado)}
-                    className="flex-1 border border-slate-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:border-amber-400 text-emerald-600"
-                    placeholder="0"
-                    min="0"
-                    max={selectedPedido.subtotal}
-                  />
+                  <label className="text-sm text-slate-600 w-24">Descuento</label>
+                  <div className="relative w-24 shrink-0">
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      aria-label="Descuento en porcentaje"
+                      value={descuentoPctTexto ?? (descuento > 0 && selectedPedido.subtotal > 0
+                        ? String(Math.round((descuento / selectedPedido.subtotal) * 1000) / 10)
+                        : '')}
+                      onChange={e => {
+                        const texto = e.target.value;
+                        const pct = Math.min(100, Math.max(0, parseFloat(texto) || 0));
+                        setDescuentoPctTexto(texto);
+                        setDescuento(Math.round(selectedPedido.subtotal * pct) / 100);
+                      }}
+                      onBlur={() => setDescuentoPctTexto(null)}
+                      disabled={Boolean(fijado)}
+                      className="w-full border border-slate-200 rounded-lg pl-3 pr-7 py-1.5 text-sm outline-none focus:border-amber-400 text-emerald-600"
+                      placeholder="0"
+                      min="0"
+                      max="100"
+                      step="any"
+                    />
+                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-sm text-slate-400 pointer-events-none">%</span>
+                  </div>
+                  <div className="relative flex-1">
+                    <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-sm text-slate-400 pointer-events-none">$</span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      aria-label="Descuento en pesos"
+                      value={descuento || ''}
+                      onChange={e => { setDescuentoPctTexto(null); setDescuento(parseFloat(e.target.value) || 0); }}
+                      disabled={Boolean(fijado)}
+                      className="w-full border border-slate-200 rounded-lg pl-6 pr-3 py-1.5 text-sm outline-none focus:border-amber-400 text-emerald-600"
+                      placeholder="0"
+                      min="0"
+                      max={selectedPedido.subtotal}
+                    />
+                  </div>
                 </div>
                 {listaPrecioSeleccionada && (
                   <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border px-3 py-2.5 ${
