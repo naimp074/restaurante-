@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { useEstadoSync } from '../../lib/sync/useEstadoSync';
-import { resincronizarTodo } from '../../lib/sync/cliente';
+import { capacidadAproximada, resincronizarTodo, usoDelEquipo } from '../../lib/sync/cliente';
+import { diasDelEquipo, diasPorRol, leerLimiteEquipo } from '../../lib/sync/archivo';
+import { useAuth } from '../../contexts/AuthContext';
 import { textoVersion, useVersionNueva, versionActual } from '../../lib/versionApp';
 
 type Tono = 'verde' | 'amarillo' | 'gris' | 'rojo';
@@ -28,6 +30,7 @@ const haceCuanto = (iso: string, ahora: number) => {
  */
 export default function EstadoConexion() {
   const sync = useEstadoSync();
+  const { user } = useAuth();
   const versionNueva = useVersionNueva();
   const [abierto, setAbierto] = useState(false);
   const [bajando, setBajando] = useState(false);
@@ -53,6 +56,11 @@ export default function EstadoConexion() {
           ? ['amarillo', 'Reconectando…', 'Se cortó la conexión en vivo con los otros equipos. Se reconecta sola; mientras tanto se revisa cada 3 segundos.']
           : ['verde', 'En vivo', 'Conectado en vivo: lo que hacen los otros equipos aparece al instante.'];
   const c = colores[tono];
+
+  // Cuánto ocupa este equipo y cuánto historial guarda (ver sync/archivo.ts).
+  const uso = abierto ? Math.min(100, Math.round((usoDelEquipo() / capacidadAproximada) * 100)) : 0;
+  const dias = diasDelEquipo(user?.rol);
+  const achicado = leerLimiteEquipo() !== null && dias !== diasPorRol(user?.rol);
 
   const bajarTodo = async () => {
     setBajando(true);
@@ -100,8 +108,21 @@ export default function EstadoConexion() {
           <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
             <dt className="text-slate-500">Datos al día</dt><dd className="text-slate-800 text-right">{haceCuanto(sync.ultimaRevision, ahora)}</dd>
             <dt className="text-slate-500">Sin subir</dt><dd className="text-slate-800 text-right">{sync.pendiente ? `${sync.pendiente} tipo(s) de dato` : 'nada'}</dd>
+            <dt className="text-slate-500">Espacio usado</dt>
+            <dd className={`text-right ${uso >= 80 ? 'font-semibold text-amber-700' : 'text-slate-800'}`}>{uso}% (aprox.)</dd>
             <dt className="text-slate-500">Versión</dt><dd className="text-slate-800 text-right">{textoVersion(versionActual)}{versionNueva ? ' (hay una nueva)' : ''}</dd>
           </dl>
+          {dias !== null && (
+            <p className={`rounded-lg px-2.5 py-2 text-[11px] ${achicado ? 'bg-amber-50 text-amber-800' : 'bg-slate-50 text-slate-600'}`}>
+              {achicado ? 'Para hacer lugar, este' : 'Este'} equipo guarda las comandas cerradas y los pagos de {dias === 1 ? 'el último día' : `los últimos ${dias} días`}.
+              {' '}Lo anterior no se borró: sigue en el servidor y se ve desde la computadora del administrador.
+            </p>
+          )}
+          {uso >= 80 && (
+            <p className="rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] text-amber-800">
+              Este equipo está casi lleno. Si hace falta, va a guardar menos días de historial para no trabarse.
+            </p>
+          )}
           <p className="text-[11px] text-slate-500">Si este equipo muestra algo distinto que los demás, compará la versión y tocá:</p>
           <button
             type="button"
