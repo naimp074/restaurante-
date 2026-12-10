@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Check, ClipboardList, Divide, Lock, Minus, Plus, Share2, Undo2, Users } from 'lucide-react';
+import { Check, ClipboardList, Divide, Lock, Minus, Plus, Printer, Share2, Undo2, Users } from 'lucide-react';
 import type { ListaPrecio, MetodoPago, Pago, Pedido, PropuestaDivision, UnidadesPagadas } from '../lib/types';
 import type { Actor } from '../lib/cobroComanda';
 import { calcularAjusteLista } from '../lib/listasPreciosStore';
+import { imprimirCuentaMesa } from '../lib/cuentaMesa';
+import { nombreDelLocal } from '../lib/nombreLocal';
 import {
   anularPagoParcial,
   CASI_NADA,
@@ -131,6 +133,29 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
   const recargo = listaEsRecargo ? ajusteLista : 0;
   const descuento = Math.min(subtotal, descuentoManual ?? (listaEsRecargo ? 0 : ajusteLista));
   const total = Math.max(0, Math.round((subtotal - descuento + recargo) * 100) / 100);
+
+  /**
+   * La cuenta de esta persona, para que vea cuánto es antes de pagar. No cobra nada.
+   * Si los precios cambian según el medio (listas de precios), muestra cuánto sería con cada uno.
+   */
+  const [errorCuenta, setErrorCuenta] = useState('');
+  const imprimirCuenta = () => {
+    if (!elegidas.length) return;
+    const suPedido = pedidoDeSeleccion(pedido, elegidas);
+    const totalCon = (m: MetodoPago) => {
+      const listaMedio = listasPrecios.find(l => l.metodo_pago === m) || null;
+      const ajuste = listaMedio ? calcularAjusteLista(suPedido, listaMedio) : 0;
+      const esRecargo = listaMedio?.tipo_ajuste === 'recargo';
+      const desc = Math.min(subtotal, descuentoManual ?? (esRecargo ? 0 : ajuste));
+      return Math.max(0, Math.round((subtotal - desc + (esRecargo ? ajuste : 0)) * 100) / 100);
+    };
+    const porMedio = metodos.filter(m => m.id !== 'mixto').map(m => ({ medio: m.label, total: totalCon(m.id) }));
+    // El ajuste de cada medio va en su renglón; arriba solo el descuento que puso la cajera a mano.
+    const manual = descuentoManual ? Math.min(subtotal, descuentoManual) : 0;
+    const conDescuento = { ...suPedido, descuento: manual, recargo: 0, total: Math.max(0, Math.round((subtotal - manual) * 100) / 100) };
+    const ok = imprimirCuentaMesa(conDescuento, nombreDelLocal(), [], { persona: persona.trim() || nombrePorDefecto, porMedio });
+    setErrorCuenta(ok ? '' : 'No pude abrir la ventana de impresión. Habilitá las ventanas emergentes y volvé a intentar.');
+  };
   const vuelto = metodo === 'efectivo' && recibido.trim() !== '' ? Number(recibido) - total : 0;
 
   const cambiar = (itemId: string, delta: number, libres: number) => {
@@ -542,6 +567,16 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
               ? 'Elegí los productos de esta persona'
               : `Cobrar ${pesos(total)} a ${persona.trim() || nombrePorDefecto}`}
           </button>
+          {elegidas.length > 0 && (
+            <button
+              type="button"
+              onClick={imprimirCuenta}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Printer size={15} />Imprimir cuenta de {persona.trim() || nombrePorDefecto} (sin cobrar)
+            </button>
+          )}
+          {errorCuenta && <p role="alert" className="text-center text-xs text-red-600">{errorCuenta}</p>}
           {elegidas.length > 0 && (
             <p className="text-center text-xs text-slate-500">
               {Math.abs(falta - subtotal) < 0.01

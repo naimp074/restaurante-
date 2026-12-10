@@ -37,3 +37,24 @@ test('muestra descuento y recargo cuando los hay', () => {
   assert.match(html, /Descuento<\/span><span>-\$2\.000/);
   assert.match(html, /Total: \$35\.000/);
 });
+
+test('cuenta de una persona: su nombre, sus productos (también partes) y cuánto sería con cada medio', () => {
+  const suyo = { ...pedido, items: [item('050', 'Milanesa', 22000), item('090', 'Pizza', 4000, { cantidad: 0.5 })], subtotal: 26000, total: 26000 };
+  const html = htmlCuentaMesa(suyo, 'Aroma', [], new Date('2026-11-17T21:00:00'), {
+    persona: 'Pablo',
+    porMedio: [{ medio: 'Efectivo', total: 23400 }, { medio: 'Débito', total: 26000 }, { medio: 'Crédito', total: 28600 }],
+  });
+  assert.match(html, /Cuenta de Pablo/);
+  assert.match(html, /½ Pizza/);
+  assert.match(html, /1x Milanesa/);
+  assert.match(html, /Según cómo pague/);
+  assert.match(html, /Efectivo<\/span><strong>\$23\.400/);
+  assert.match(html, /Crédito<\/span><strong>\$28\.600/);
+  assert.doesNotMatch(html, /Personas<\/span>/);
+});
+
+test('si con todos los medios da lo mismo, va un solo total', () => {
+  const html = htmlCuentaMesa(pedido, 'Aroma', [], new Date(), { persona: 'Ana', porMedio: [{ medio: 'Efectivo', total: 37000 }, { medio: 'Débito', total: 37000 }] });
+  assert.match(html, /Total: \$37\.000/);
+  assert.doesNotMatch(html, /Según cómo pague/);
+});
