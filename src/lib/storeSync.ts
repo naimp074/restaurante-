@@ -37,19 +37,50 @@ export const leerTexto = (key: string): string | null => {
   return texto;
 };
 
-/** Guarda el texto (JSON), comprimido si es una clave pesada. Avisa claro si no hay lugar. */
+/**
+ * Qué hacer cuando no entra una escritura: la sync se engancha acá para hacer lugar (sacar historial
+ * viejo que ya está en el servidor). Recibe con qué probar si ya entra; devuelve si se pudo guardar.
+ */
+type HacerLugar = (key: string, texto: string, probar: (texto: string) => boolean) => boolean;
+let hacerLugar: HacerLugar | undefined;
+let haciendoLugar = false;
+export const alQuedarseSinEspacio = (fn?: HacerLugar) => {
+  hacerLugar = fn;
+};
+
+const escribir = (key: string, texto: string) => {
+  const crudo = clavesComprimibles.has(key) && texto.length > umbralCompresion ? comprimir(texto) : texto;
+  window.localStorage.setItem(key, crudo);
+  if (crudo !== texto) cacheTexto.set(key, { crudo, texto });
+  else cacheTexto.delete(key);
+};
+
+/** Guarda el texto (JSON), comprimido si es una clave pesada. Si no hay lugar, primero intenta hacerlo. */
 export const guardarTexto = (key: string, texto: string) => {
   const enCache = cacheTexto.get(key);
   if (enCache && enCache.texto === texto && window.localStorage.getItem(key) === enCache.crudo) return;
-  const crudo = clavesComprimibles.has(key) && texto.length > umbralCompresion ? comprimir(texto) : texto;
   try {
-    window.localStorage.setItem(key, crudo);
+    escribir(key, texto);
   } catch (error) {
-    if (sinEspacio(error)) throw new Error(mensajeSinEspacio);
-    throw error;
+    if (!sinEspacio(error)) throw error;
+    if (!hacerLugar || haciendoLugar) throw new Error(mensajeSinEspacio);
+    haciendoLugar = true;
+    let guardado = false;
+    try {
+      guardado = hacerLugar(key, texto, intento => {
+        try {
+          escribir(key, intento);
+          return true;
+        } catch (otro) {
+          if (sinEspacio(otro)) return false;
+          throw otro;
+        }
+      });
+    } finally {
+      haciendoLugar = false;
+    }
+    if (!guardado) throw new Error(mensajeSinEspacio);
   }
-  if (crudo !== texto) cacheTexto.set(key, { crudo, texto });
-  else cacheTexto.delete(key);
 };
 
 /**

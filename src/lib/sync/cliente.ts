@@ -1,5 +1,5 @@
 import { supabase } from '../supabase';
-import { applyStoreLocally, emitStoreEvent, guardarTexto, leerTexto } from '../storeSync';
+import { alQuedarseSinEspacio, applyStoreLocally, emitStoreEvent, guardarTexto, leerTexto } from '../storeSync';
 import type { Rol } from '../types';
 import { clavesSync, documentoPorClave, documentosSync } from './documentos';
 import { loadColaSync, loadEstadoSync, saveColaSync, setEstadoSync } from './estado';
@@ -7,7 +7,8 @@ import { puedeEscribirClave, puedeEscribirRegistro } from './permisos';
 import { aplanar, baseDe, cambiosDesde, fusionarRemotos, huella, rearmar, reemplazarConRemotos, type CambioLocal, type RegistroRemoto } from './registros';
 import { clavesConBaseCompleta, resolverConflicto } from './conflictos';
 import { consumirAutorizacion, esBorradoMasivo } from './borradoMasivo';
-import { registrarLlegadasACocina, type ViaLlegada } from './demoraCocina';
+import { demoraCocinaStorageKey, registrarLlegadasACocina, type ViaLlegada } from './demoraCocina';
+import { clavesArchivables, diasDelEquipo, limiteEquipoStorageKey, seGuardaEnEquipo, siguientePaso } from './archivo';
 
 export { autorizarBorradoMasivo, esBorradoMasivo } from './borradoMasivo';
 
@@ -84,7 +85,7 @@ const parseLocal = (clave: string): unknown => leerJson<unknown>(clave, null);
 
 const saveBase = (clave: string, base: Record<string, string>, extras?: Map<string, unknown>) => {
   const bases = loadBases();
-  bases[clave] = base;
+  bases[clave] = sinArchivados(clave, base);
   guardarTexto(baseStorageKey, JSON.stringify(bases));
   if (!clavesConBaseCompleta.has(clave)) return;
 
@@ -105,6 +106,142 @@ const saveBase = (clave: string, base: Record<string, string>, extras?: Map<stri
     // Sin lugar: se resuelve igual, solo que sin saber qué cambió cada lado.
   }
 };
+
+/* ---------- Historial que este equipo no guarda (ver archivo.ts) ---------- */
+
+/**
+ * Registros que este equipo sacó de su copia porque son viejos (siguen en el servidor). Sirve de seguro:
+ * si una subida que estaba en curso guarda su base vieja, estos no vuelven a figurar como "subidos", y
+ * nunca se suben como borrados.
+ */
+const archivados = new Map<string, Map<string, string>>();
+/** Anota qué se sacó y cómo era (su huella): solo se descarta algo si sigue igual a eso. */
+/** Para las pruebas: cada prueba arranca como un equipo recién abierto. */
+export const olvidarArchivados = () => archivados.clear();
+const marcarArchivado = (clave: string, id: string, huellaArchivada: string) => {
+  if (!archivados.has(clave)) archivados.set(clave, new Map());
+  archivados.get(clave)!.set(id, huellaArchivada);
+};
+
+const idsLocales = (clave: string) => {
+  const local = parseLocal(clave);
+  return new Set(Array.isArray(local) ? local.map(item => `#${(item as { id?: unknown })?.id}`) : []);
+};
+
+/** La base sin los registros archivados que ya no están en este equipo. */
+const sinArchivados = (clave: string, base: Record<string, string>) => {
+  const deLaClave = archivados.get(clave);
+  if (!deLaClave?.size) return base;
+  // Casi siempre ninguno está: así no se relee la lista entera en cada subida (los envíos a cocina van rápido).
+  const enBase = [...deLaClave.keys()].filter(id => id in base);
+  if (!enBase.length) return base;
+  const locales = idsLocales(clave);
+  const limpia = { ...base };
+  enBase.forEach(id => { if (!locales.has(id)) delete limpia[id]; });
+  return limpia;
+};
+
+/** Lo que llega del servidor y este equipo no guarda se toma como "sacado de este equipo" (no como borrado). */
+const archivarFilas = <T extends RegistroRemoto>(clave: string, filas: T[]): T[] => {
+  const dias = clavesArchivables.includes(clave) ? diasDelEquipo(sesion.rol) : null;
+  if (dias === null) return filas;
+  const ahora = Date.now();
+  return filas.map(fila => {
+    if (fila.eliminado || seGuardaEnEquipo(clave, fila.payload, dias, ahora)) return fila;
+    marcarArchivado(clave, fila.registro_id, huella(fila.payload));
+    return { ...fila, eliminado: true, payload: null };
+  });
+};
+
+/**
+ * Saca de este equipo las comandas cerradas y los pagos más viejos que `dias`. Solo lo que ya está
+ * igual en el servidor: lo que tiene cambios sin subir se queda. Primero se saca de la base (lo "ya
+ * subido") y recién después de la copia: si algo se corta en el medio, a lo sumo se vuelve a subir
+ * algo igual, nunca se sube un borrado.
+ */
+const podarClave = (clave: string, dias: number | null) => {
+  if (dias === null) return 0;
+  const local = parseLocal(clave);
+  if (!Array.isArray(local)) return 0;
+  const bases = loadBases();
+  const base = { ...(bases[clave] || {}) };
+  const ahora = Date.now();
+  const quitar = new Set<string>();
+  local.forEach(item => {
+    if (seGuardaEnEquipo(clave, item, dias, ahora)) return;
+    const id = `#${(item as { id?: unknown })?.id}`;
+    if (base[id] && base[id] === huella(item)) quitar.add(id);
+  });
+  if (!quitar.size) return 0;
+  quitar.forEach(id => { marcarArchivado(clave, id, base[id]); delete base[id]; });
+  bases[clave] = base;
+  guardarTexto(baseStorageKey, JSON.stringify(bases));
+  try {
+    const todos = loadBaseDatos();
+    if (todos[clave]) {
+      quitar.forEach(id => { delete todos[clave][id]; });
+      guardarTexto(baseDatosStorageKey, JSON.stringify(todos));
+    }
+  } catch {
+    // Es solo una ayuda para combinar cambios: si no se pudo, no pasa nada.
+  }
+  guardarLocal(clave, local.filter(item => !quitar.has(`#${(item as { id?: unknown })?.id}`)));
+  return quitar.size;
+};
+
+/** Deja este equipo con el historial que le corresponde. */
+export const podarEquipo = () => {
+  const dias = diasDelEquipo(sesion.rol);
+  return clavesArchivables.reduce((total, clave) => total + podarClave(clave, dias), 0);
+};
+
+/** Cuánto ocupa lo guardado (en caracteres). El navegador del iPhone deja unos 2,5 millones. */
+export const capacidadAproximada = 2_500_000;
+export const usoDelEquipo = () => {
+  if (typeof window === 'undefined') return 0;
+  let total = 0;
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const clave = window.localStorage.key(i) || '';
+    total += clave.length + (window.localStorage.getItem(clave)?.length || 0);
+  }
+  return total;
+};
+
+/** Baja un paso los días que guarda el equipo y saca lo que sobra. Devuelve false si ya estaba al mínimo. */
+const achicarUnPaso = () => {
+  const siguiente = siguientePaso(diasDelEquipo(sesion.rol));
+  if (siguiente === null) return false;
+  window.localStorage.setItem(limiteEquipoStorageKey, String(siguiente));
+  podarEquipo();
+  return true;
+};
+
+/**
+ * Cuando una escritura no entra: primero descarta ayudas que se pueden rearmar, después va guardando
+ * menos días de historial hasta que entre. Lo que está sin subir nunca se saca.
+ */
+alQuedarseSinEspacio((clave, texto, probar) => {
+  [baseDatosStorageKey, demoraCocinaStorageKey].forEach(k => { if (k !== clave) window.localStorage.removeItem(k); });
+  if (clave === baseDatosStorageKey || clave === demoraCocinaStorageKey) return true; // Se descarta: no hace falta.
+  if (probar(texto)) return true;
+  const ajustar = (t: string) => {
+    if (!clavesArchivables.includes(clave) || !archivados.get(clave)?.size) return t;
+    try {
+      const lista = JSON.parse(t);
+      if (!Array.isArray(lista)) return t;
+      const fuera = archivados.get(clave)!;
+      // Si justo se estaba cambiando uno de esos registros, se queda (y se sube): solo sale si está igual.
+      return JSON.stringify(lista.filter(item => fuera.get(`#${(item as { id?: unknown })?.id}`) !== huella(item)));
+    } catch {
+      return t;
+    }
+  };
+  if (podarEquipo() && probar(ajustar(texto))) return true;
+  while (achicarUnPaso()) {
+    if (probar(ajustar(texto))) return true;
+  }
+  return false;
+});
 
 const guardarLocal = (clave: string, valor: unknown) => {
   const def = documentoPorClave(clave);
@@ -222,7 +359,7 @@ const registrarVistos = (clave: string, filas: (RegistroRemoto & { updated_at?: 
 };
 
 const refrescarClave = async (localId: string, clave: string) => {
-  const filas = await leerRemotos(localId, clave);
+  const filas = archivarFilas(clave, await leerRemotos(localId, clave));
   const { valor, base } = reemplazarConRemotos(parseLocal(clave), filas);
   guardarLocal(clave, valor);
   saveBase(clave, base);
@@ -246,12 +383,13 @@ export const aplicarRegistrosRemotos = (
       .filter(fila => !fila.eliminado && fila.payload)
       .map(fila => ({ payload: fila.payload, local: previos.get(String((fila.payload as { id?: unknown }).id)), updated_at: fila.updated_at })), via);
   }
-  const resultado = fusionarRemotos(local, loadBases()[clave] || {}, filas);
+  const aGuardar = archivarFilas(clave, filas);
+  const resultado = fusionarRemotos(local, loadBases()[clave] || {}, aGuardar);
   if (resultado) {
     if (resultado.valor !== local) guardarLocal(clave, resultado.valor);
     saveBase(clave, resultado.base);
   }
-  registrarVistos(clave, filas, resultado ? resultado.base : loadBases()[clave] || {});
+  registrarVistos(clave, aGuardar, resultado ? resultado.base : loadBases()[clave] || {});
   registrarUltima(filas);
 };
 
@@ -329,7 +467,9 @@ const resolverChoques = async (localId: string, clave: string, base: Record<stri
 const subirClave = async (localId: string, clave: string): Promise<{ resultado: 'ok' | 'rechazado'; avisos: string[] }> => {
   if (!supabase) return { resultado: 'ok', avisos: [] };
   const base = { ...(loadBases()[clave] || {}) };
-  const cambios = cambiosDesde(parseLocal(clave), base);
+  const archivadosClave = archivados.get(clave);
+  // Lo que este equipo sacó por viejo no se borró: sigue en el servidor.
+  const cambios = cambiosDesde(parseLocal(clave), base).filter(c => !(c.eliminado && archivadosClave?.has(c.registroId)));
   const borrados = cambios.filter(c => c.eliminado).length;
   const autorizado = consumirAutorizacion(clave);
   if (esBorradoMasivo(borrados, Object.keys(base).length) && !autorizado) {
@@ -489,10 +629,11 @@ export const hidratarDesdeRemoto = () => enSerie(async () => {
       } else if (completa && (soloLectura || (!bases[clave] && !cola.includes(clave) && remotos.length))) {
         // Dispositivo nuevo (o recién actualizado), o datos que este rol solo puede leer:
         // el servidor es la referencia.
-        const { valor, base } = reemplazarConRemotos(parseLocal(clave), remotos);
+        const aGuardar = archivarFilas(clave, remotos);
+        const { valor, base } = reemplazarConRemotos(parseLocal(clave), aGuardar);
         guardarLocal(clave, valor);
         saveBase(clave, base);
-        registrarVistos(clave, remotos, base);
+        registrarVistos(clave, aGuardar, base);
       } else if (remotos.length) {
         aplicarRegistrosRemotos(clave, remotos);
       }
@@ -503,6 +644,9 @@ export const hidratarDesdeRemoto = () => enSerie(async () => {
       }
     });
     registrarUltima(filas);
+    // Cada equipo guarda solo el historial que usa; si igual está casi lleno, hace lugar antes de que falle.
+    podarEquipo();
+    if (usoDelEquipo() > capacidadAproximada * 0.85) achicarUnPaso();
     setEstadoSync({ ultimaRevision: new Date().toISOString(), errorBajar: '' });
   } catch (error) {
     setEstadoSync({ errorBajar: error instanceof Error ? error.message : 'No se pudieron leer los datos del local.' });

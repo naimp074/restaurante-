@@ -88,16 +88,30 @@ const api = await compilar(`
 // ---------- Dispositivos ----------
 const crearDispositivo = () => {
   const storage = new Map();
+  // Como el navegador: si se pasa del límite (en caracteres), no guarda y avisa QuotaExceededError.
+  const dispositivo = { storage, limite: Infinity };
+  const usado = () => [...storage].reduce((suma, [k, v]) => suma + k.length + v.length, 0);
   const win = Object.assign(new EventTarget(), {
     localStorage: {
       getItem: k => storage.get(k) ?? null,
-      setItem: (k, v) => storage.set(k, String(v)),
+      setItem: (k, v) => {
+        const texto = String(v);
+        if (usado() - (storage.has(k) ? k.length + storage.get(k).length : 0) + k.length + texto.length > dispositivo.limite) {
+          const error = new Error('The quota has been exceeded.');
+          error.name = 'QuotaExceededError';
+          throw error;
+        }
+        storage.set(k, texto);
+      },
       removeItem: k => storage.delete(k),
+      key: i => [...storage.keys()][i] ?? null,
+      get length() { return storage.size; },
     },
     setTimeout: () => 0,
     clearTimeout: () => {},
   });
-  return { storage, win };
+  dispositivo.win = win;
+  return dispositivo;
 };
 
 let dispositivos;
@@ -107,7 +121,11 @@ const en = async (nombre, fn) => {
   api.resetLocalIdSync();
   return fn();
 };
-const leer = (nombre, clave) => JSON.parse(dispositivos[nombre].storage.get(clave) ?? 'null');
+const leer = (nombre, clave) => {
+  // Lo pesado se guarda comprimido: se lee como lo lee el sistema.
+  globalThis.window = dispositivos[nombre].win;
+  return JSON.parse(api.leerTexto(clave) ?? 'null');
+};
 const pedidos = 'restaurant-demo-pedidos';
 
 beforeEach(() => {
@@ -119,6 +137,7 @@ beforeEach(() => {
   Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, configurable: true, writable: true });
   api.configurarSesionSync({ rol: 'admin', userId: 'u-admin' });
   api.onStoreWrite(clave => api.encolarClave(clave));
+  api.olvidarArchivados();
 });
 
 // ---------- Lógica pura ----------
@@ -593,4 +612,146 @@ test('confirmarSubida: si el servidor falla avisa error', async () => {
   } finally {
     globalThis.__supabaseFalso.from = fromOriginal;
   }
+});
+
+
+// ---------- Cada equipo guarda solo el historial que usa ----------
+const haceDias = dias => new Date(Date.now() - dias * 24 * 60 * 60 * 1000).toISOString();
+const historial = () => [
+  { id: 'vieja-cobrada', estado: 'cobrado', updated_at: haceDias(10), created_at: haceDias(10), total: 1 },
+  { id: 'hoy-cobrada', estado: 'cobrado', updated_at: haceDias(0.1), created_at: haceDias(0.2), total: 2 },
+  { id: 'vieja-abierta', estado: 'entregado', updated_at: haceDias(10), created_at: haceDias(10), total: 3 },
+  { id: 'vieja-cuenta-corriente', estado: 'cuenta_corriente', updated_at: haceDias(10), created_at: haceDias(10), total: 4 },
+  { id: 'vieja-cancelada', estado: 'cancelado', updated_at: haceDias(5), created_at: haceDias(5), total: 5 },
+];
+const pagosHistorial = () => [
+  { id: 'pago-viejo', created_at: haceDias(10), total_cobrado: 1 },
+  { id: 'pago-hoy', created_at: haceDias(0.1), total_cobrado: 2 },
+];
+const subirHistorial = async () => {
+  await en('tablet', async () => {
+    guardarPedidos(historial());
+    api.writeStore('restaurant-pagos', pagosHistorial(), 'restaurant-pagos-updated');
+  });
+  await en('tablet', () => api.vaciarColaSync());
+};
+/** Texto al azar: no se comprime (como el contenido real de muchas comandas). */
+const azar = largo => Array.from({ length: largo }, () => String.fromCharCode(33 + Math.floor(Math.random() * 90))).join('');
+const borradosEnServidor = () => [...servidor.filas.values()].filter(f => f.eliminado).map(f => f.registro_id);
+const comoRol = async (rol, nombre, fn) => {
+  api.configurarSesionSync({ rol, userId: `u-${rol}` });
+  try { return await en(nombre, fn); } finally { api.configurarSesionSync({ rol: 'admin', userId: 'u-admin' }); }
+};
+
+test('el celular de la moza guarda solo 3 días de comandas cerradas y pagos; nada se borra del servidor', async () => {
+  await subirHistorial();
+  const reloj = servidor.reloj;
+  await comoRol('moza', 'caja', () => api.hidratarDesdeRemoto());
+  assert.deepEqual(leer('caja', pedidos).map(p => p.id).sort(), ['hoy-cobrada', 'vieja-abierta', 'vieja-cuenta-corriente']);
+  assert.deepEqual(leer('caja', 'restaurant-pagos').map(p => p.id), ['pago-hoy']);
+  assert.equal(servidor.reloj, reloj, 'no subió nada');
+  assert.equal(servidor.filas.size, 7);
+  // La revisión periódica no los vuelve a bajar: ya sabe que están en el servidor.
+  assert.equal(await comoRol('moza', 'caja', () => api.verificarConServidor()), 0);
+  assert.equal(leer('caja', pedidos).length, 3);
+});
+
+test('admin y encargado siguen guardando todo; la caja, 40 días', async () => {
+  await subirHistorial();
+  await comoRol('encargado', 'caja', () => api.hidratarDesdeRemoto());
+  assert.equal(leer('caja', pedidos).length, 5);
+  await comoRol('cajero', 'tablet', () => api.hidratarDesdeRemoto());
+  assert.equal(leer('tablet', pedidos).length, 5);
+});
+
+test('un equipo que ya tenía todo saca lo viejo al abrir, sin subir ningún borrado', async () => {
+  await subirHistorial();
+  await en('caja', () => api.hidratarDesdeRemoto()); // como admin: baja todo
+  assert.equal(leer('caja', pedidos).length, 5);
+  const reloj = servidor.reloj;
+  await comoRol('moza', 'caja', async () => {
+    await api.hidratarDesdeRemoto();
+    await api.vaciarColaSync();
+  });
+  assert.equal(leer('caja', pedidos).length, 3);
+  assert.equal(servidor.reloj, reloj);
+  assert.deepEqual(borradosEnServidor(), []);
+  // Y lo que llega después de otros equipos se sigue aplicando normal.
+  await en('tablet', async () => { guardarPedidos([...historial(), { id: 'nueva', estado: 'pendiente', created_at: haceDias(0), updated_at: haceDias(0) }]); });
+  await en('tablet', () => api.vaciarColaSync());
+  await comoRol('moza', 'caja', () => api.hidratarDesdeRemoto());
+  assert.ok(leer('caja', pedidos).some(p => p.id === 'nueva'));
+  assert.ok(!leer('caja', pedidos).some(p => p.id === 'vieja-cobrada'));
+});
+
+test('lo que tiene cambios sin subir no se saca del equipo, aunque sea viejo', async () => {
+  await subirHistorial();
+  await en('caja', () => api.hidratarDesdeRemoto());
+  await en('caja', async () => {
+    guardarPedidos(leer('caja', pedidos).map(p => (p.id === 'vieja-cobrada' ? { ...p, nota: 'corregida' } : p)));
+  });
+  await comoRol('moza', 'caja', async () => { api.podarEquipo(); });
+  assert.ok(leer('caja', pedidos).some(p => p.id === 'vieja-cobrada'), 'se queda hasta subirse');
+  await comoRol('moza', 'caja', () => api.vaciarColaSync());
+  assert.equal(servidor.filas.get(`${pedidos}|#vieja-cobrada`).payload.nota, 'corregida');
+  assert.deepEqual(borradosEnServidor(), []);
+});
+
+test('si una subida en curso guarda una base vieja, lo sacado del equipo nunca se sube como borrado', async () => {
+  await subirHistorial();
+  await en('caja', () => api.hidratarDesdeRemoto());
+  const baseVieja = dispositivos.caja.storage.get('restaurant-sync-base');
+  await comoRol('moza', 'caja', async () => { api.podarEquipo(); });
+  // Como si una subida que había empezado antes guardara la base que tenía en memoria.
+  dispositivos.caja.storage.set('restaurant-sync-base', baseVieja);
+  await comoRol('moza', 'caja', async () => {
+    guardarPedidos([...leer('caja', pedidos), { id: 'otra', estado: 'pendiente', created_at: haceDias(0), updated_at: haceDias(0) }]);
+    await api.vaciarColaSync();
+  });
+  assert.ok(servidor.filas.has(`${pedidos}|#otra`));
+  assert.deepEqual(borradosEnServidor(), []);
+});
+
+test('si el equipo se llena, hace lugar solo: guarda lo nuevo, sube lo pendiente y no borra nada del servidor', async () => {
+  const viejas = Array.from({ length: 20 }, (_, i) => ({ id: `v${i}`, estado: 'cobrado', updated_at: haceDias(20), created_at: haceDias(20), relleno: azar(3000) }));
+  await en('tablet', async () => { guardarPedidos(viejas); });
+  await en('tablet', () => api.vaciarColaSync());
+  await comoRol('cajero', 'caja', () => api.hidratarDesdeRemoto());
+  assert.equal(leer('caja', pedidos).length, 20, 'la caja guarda 40 días');
+  // El navegador ya no deja guardar mucho más.
+  const usado = [...dispositivos.caja.storage].reduce((s, [k, v]) => s + k.length + v.length, 0);
+  dispositivos.caja.limite = usado + 500;
+  await comoRol('cajero', 'caja', async () => {
+    guardarPedidos([...leer('caja', pedidos), { id: 'mesa-hoy', estado: 'pendiente', created_at: haceDias(0), updated_at: haceDias(0), relleno: azar(3000) }]);
+  });
+  assert.ok(leer('caja', pedidos).some(p => p.id === 'mesa-hoy'), 'la comanda nueva se guardó');
+  assert.equal(dispositivos.caja.storage.get('restaurant-equipo-dias'), '14');
+  assert.equal(leer('caja', pedidos).length, 1);
+  await comoRol('cajero', 'caja', () => api.vaciarColaSync());
+  assert.ok(servidor.filas.has(`${pedidos}|#mesa-hoy`));
+  assert.deepEqual(borradosEnServidor(), []);
+  assert.equal(servidor.filas.size, 21);
+});
+
+test('si se llena con cambios sin subir, primero sube y nunca los saca', async () => {
+  const relleno = 'x'.repeat(3000);
+  await en('tablet', async () => { guardarPedidos([{ id: 'v1', estado: 'cobrado', updated_at: haceDias(20), created_at: haceDias(20), relleno }]); });
+  await en('tablet', () => api.vaciarColaSync());
+  await comoRol('cajero', 'caja', () => api.hidratarDesdeRemoto());
+  // Una comanda vieja cambiada en este equipo, sin subir todavía.
+  await comoRol('cajero', 'caja', async () => {
+    guardarPedidos([{ ...leer('caja', pedidos)[0], nota: 'sin subir' }]);
+  });
+  const usado = [...dispositivos.caja.storage].reduce((s, [k, v]) => s + k.length + v.length, 0);
+  dispositivos.caja.limite = usado + 100;
+  await assert.rejects(
+    comoRol('cajero', 'caja', async () => { guardarPedidos([...leer('caja', pedidos), { id: 'grande', estado: 'pendiente', created_at: haceDias(0), relleno }]); }),
+    /sin espacio/,
+  );
+  api.configurarSesionSync({ rol: 'admin', userId: 'u-admin' });
+  assert.equal(leer('caja', pedidos)[0].nota, 'sin subir', 'lo pendiente sigue en el equipo');
+  dispositivos.caja.limite = Infinity;
+  await comoRol('cajero', 'caja', () => api.vaciarColaSync());
+  assert.equal(servidor.filas.get(`${pedidos}|#v1`).payload.nota, 'sin subir');
+  assert.deepEqual(borradosEnServidor(), []);
 });
