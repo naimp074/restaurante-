@@ -24,7 +24,7 @@ import { cajaAbiertaActual, efectivoGastadoDeLaCaja, recalcularEsperadoEfectivo 
 import { useUsuarios } from '../lib/usuariosStore';
 import { SueldosDelMes } from '../components/Sueldos';
 import { gastosRecuperables } from '../lib/gastosRecuperables';
-import { alcanceSegunCuenta, efectivoDelCajon, nombreUsuario, periodoActual, registrarGasto } from '../lib/sueldos';
+import { alcanceSegunCuenta, efectivoDelCajon, nombreUsuario, periodoActual, registrarGasto, seEditaEnFormulario } from '../lib/sueldos';
 import { useFichadas } from '../lib/fichadas';
 import { RevisionArqueosCajaGrande } from '../components/RevisionArqueosCajaGrande';
 import { esAjustePorConteo, esCorreccionArqueo } from '../lib/correccionCajaGrande';
@@ -1061,7 +1061,7 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
                     <td className="py-3 px-4 text-center">
                       {cuentasMixtas?.length ? cuentasMixtas.map(parte => <p key={`${gasto.id}-${parte.cuenta_id}`} className="text-xs font-medium text-slate-700">{parte.nombre}: {formatMoney(parte.monto)}</p>) : <p className="text-xs font-medium text-slate-700">{cuenta?.nombre || 'Sin cuenta'}</p>}
                       <p className="text-[11px] text-slate-400">
-                        {gasto.alcance === 'caja_dia' ? 'Caja del dia' : 'General'}
+                        {gasto.alcance === 'caja_dia' || efectivoDelCajon(gasto) > 0 ? 'Caja del dia' : 'General'}
                       </p>
                     </td>
                     <td className="py-3 px-4 text-center text-xs text-slate-500">{metodosConfig[gasto.metodo_pago]}</td>
@@ -1084,8 +1084,9 @@ export default function Gastos({ apartadoInicial, onNavigate }: GastosProps) {
                         <div className="flex items-center justify-center gap-1">
                           <button
                             onClick={() => abrirEdicion(gasto)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:bg-amber-50 hover:text-amber-600 transition-colors"
-                            title="Editar gasto"
+                            disabled={!seEditaEnFormulario(gasto)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:bg-amber-50 hover:text-amber-600 transition-colors disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                            title={seEditaEnFormulario(gasto) ? 'Editar gasto' : 'Se pagó en varias partes: para corregirlo, borralo y cargalo de nuevo'}
                             aria-label={`Editar gasto ${gasto.concepto}`}
                           >
                             <Pencil size={14} />

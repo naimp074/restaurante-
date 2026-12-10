@@ -2,8 +2,8 @@ import type { Gasto, Profile } from './types';
 import { dayKey } from './fechas';
 import { loadGastos, saveGastos } from './gastosStore';
 import { aplicarGastoEnCajaDia, loadCajasDiarias } from './cajaStore';
-import { cajaAbiertaActual } from './esperadoCaja';
-import { cuentaCajaDiaId, registrarSalidaCuenta } from './finance';
+import { cajaAbiertaActual, efectivoEnCajaAbierta } from './esperadoCaja';
+import { cuentaCajaDiaId, loadCuentasDinero, registrarSalidaCuenta } from './finance';
 import { withStoreTransaction } from './storeSync';
 import { nuevoId } from './ids';
 
@@ -127,6 +127,33 @@ export const registrarGasto = (gasto: Gasto) => withStoreTransaction(() => {
   return gasto;
 });
 
+/** Una parte de un sueldo pagado de varias cuentas (ej: lo que hay en la caja del día y el resto de la caja grande). */
+export interface ParteSueldo {
+  cuenta_id: string;
+  monto: number;
+}
+
+/**
+ * El formulario de "Editar gasto" maneja a lo sumo una parte en efectivo y una por transferencia.
+ * Un pago en más partes (ej. caja del día + caja grande + banco) se corrige borrándolo y cargándolo de nuevo.
+ */
+export const seEditaEnFormulario = (gasto: Gasto) => {
+  const partes = gasto.pagos_divididos || [];
+  if (gasto.metodo_pago !== 'mixto' || !partes.length) return true;
+  const efectivo = partes.filter(p => p.metodo_pago === 'efectivo').length;
+  return partes.length <= 2 && efectivo <= 1 && partes.length - efectivo <= 1;
+};
+
+/** Junta las partes de la misma cuenta y saca las vacías. */
+export const juntarPartes = (partes: ParteSueldo[]): ParteSueldo[] => {
+  const porCuenta = new Map<string, number>();
+  partes.forEach(p => {
+    const monto = redondear(Number(p.monto) || 0);
+    if (p.cuenta_id && monto > 0) porCuenta.set(p.cuenta_id, redondear((porCuenta.get(p.cuenta_id) || 0) + monto));
+  });
+  return [...porCuenta].map(([cuenta_id, monto]) => ({ cuenta_id, monto }));
+};
+
 export interface DatosPagoSueldo {
   usuario: Profile;
   periodo: string;
@@ -141,12 +168,15 @@ export interface DatosPagoSueldo {
   creado_por?: string;
   /** Texto del gasto; si no viene, se arma con el nombre y el mes. */
   concepto?: string;
+  /** Pago en partes, de distintas cuentas. Si viene, reemplaza a metodo_pago/cuenta_id/desde_caja_dia. */
+  partes?: ParteSueldo[];
 }
 
 export const pagarSueldo = (datos: DatosPagoSueldo): Gasto => {
   const monto = redondear(Number(datos.monto) || 0);
   if (monto <= 0) throw new Error('Ingresá un monto mayor que cero.');
   if (!/^\d{4}-\d{2}$/.test(datos.periodo)) throw new Error('Elegí el mes que se paga.');
+  if (datos.partes) return pagarSueldoEnPartes(datos, monto);
   const enCaja = datos.desde_caja_dia && datos.metodo_pago === 'efectivo';
   // Sin caja abierta el efectivo del cajón ya pasó a la caja grande: el pago no caería en ningún arqueo.
   if (enCaja && !cajaAbiertaActual(loadCajasDiarias())) throw new Error('La caja del día está cerrada. Abrí la caja o pagá desde la caja grande.');
@@ -164,6 +194,66 @@ export const pagarSueldo = (datos: DatosPagoSueldo): Gasto => {
     created_at: new Date().toISOString(),
     creado_por: datos.creado_por,
     cuenta_origen_id: cuenta,
+    comprobante: '',
+    estado: 'pagado',
+    vencimiento: datos.fecha,
+    recurrente: false,
+    empleado_id: datos.usuario.id,
+    periodo: datos.periodo,
+    sueldo_mes: datos.usuario.sueldo,
+  });
+};
+
+/**
+ * Sueldo pagado de varias cuentas: cada parte sale de su cuenta. La parte de la caja del día baja lo
+ * esperado del arqueo (es plata del cajón); la de la caja grande o el banco, no.
+ */
+const pagarSueldoEnPartes = (datos: DatosPagoSueldo, monto: number): Gasto => {
+  const partes = juntarPartes(datos.partes || []);
+  if (!partes.length) throw new Error('Indicá cuánto sale de cada cuenta.');
+  const suma = redondear(partes.reduce((s, p) => s + p.monto, 0));
+  if (Math.abs(suma - monto) > 0.009) {
+    throw new Error(`Las partes suman $${suma.toLocaleString('es-AR')} y el pago es de $${monto.toLocaleString('es-AR')}. Tienen que coincidir.`);
+  }
+  const cuentas = loadCuentasDinero();
+  const metodoDe = (cuentaId: string): 'efectivo' | 'transferencia' => {
+    if (cuentaId === cuentaCajaDiaId) return 'efectivo';
+    const cuenta = cuentas.find(c => c.id === cuentaId);
+    if (!cuenta) throw new Error('Una de las cuentas elegidas ya no existe.');
+    return cuenta.tipo === 'efectivo' ? 'efectivo' : 'transferencia';
+  };
+  const delCajon = partes.find(p => p.cuenta_id === cuentaCajaDiaId)?.monto || 0;
+  if (delCajon > 0) {
+    // Sin caja abierta el efectivo del cajón ya pasó a la caja grande: el pago no caería en ningún arqueo.
+    if (!cajaAbiertaActual(loadCajasDiarias())) throw new Error('La caja del día está cerrada. Abrí la caja o pagá esa parte desde la caja grande.');
+    const hay = efectivoEnCajaAbierta(datos.fecha);
+    if (delCajon - hay > 0.009) {
+      throw new Error(`En la caja del día hay $${hay.toLocaleString('es-AR')}. Lo que falta pagalo desde otra cuenta (por ejemplo, la caja grande).`);
+    }
+  }
+  const pagos_divididos = partes.map(p => ({ metodo_pago: metodoDe(p.cuenta_id), cuenta_id: p.cuenta_id, monto: p.monto }));
+  // Si en realidad sale todo de una sola cuenta, se guarda como un pago común.
+  if (pagos_divididos.length === 1) {
+    const [unica] = pagos_divididos;
+    return pagarSueldo({
+      ...datos, partes: undefined, metodo_pago: unica.metodo_pago, cuenta_id: unica.cuenta_id,
+      desde_caja_dia: unica.cuenta_id === cuentaCajaDiaId,
+    });
+  }
+  return registrarGasto({
+    id: nuevoId('gasto'),
+    fecha: datos.fecha,
+    concepto: datos.concepto?.trim() || `Sueldo ${nombreUsuario(datos.usuario)} · ${nombrePeriodo(datos.periodo)}`,
+    categoria: 'sueldo',
+    // "General": así solo la parte de la caja del día (por su cuenta) baja el arqueo, y no la de la caja grande.
+    alcance: 'general',
+    metodo_pago: 'mixto',
+    monto,
+    observaciones: (datos.observaciones || '').trim(),
+    created_at: new Date().toISOString(),
+    creado_por: datos.creado_por,
+    cuenta_origen_id: pagos_divididos[0].cuenta_id,
+    pagos_divididos,
     comprobante: '',
     estado: 'pagado',
     vencimiento: datos.fecha,
