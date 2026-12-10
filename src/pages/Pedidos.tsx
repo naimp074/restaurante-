@@ -22,7 +22,7 @@ import {
   estadoCobroConfig, itemSinEnviar, itemsSinEnviar, liberarComandaVacia, nombreMedio, seReabrioSinAnular, unirComandas, nuevaSolicitud, puedeAnularItems, puedeCambiarPrecio, type Actor,
 } from '../lib/cobroComanda';
 import SolicitarCobro from '../components/SolicitarCobro';
-import { nuevaSolicitudDividida, type PersonaDivision } from '../lib/pagosParciales';
+import { cancelarEnvio, envioCobrado, mandarPersonaACaja, nuevaSolicitudDividida, type PersonaDivision } from '../lib/pagosParciales';
 import { imprimirCuentaMesa } from '../lib/cuentaMesa';
 import PedirMotivo from '../components/PedirMotivo';
 
@@ -56,6 +56,9 @@ const textoEvento: Record<TipoEventoComanda, string> = {
   pago_anulado: 'Caja anuló el cobro',
   pago_parcial: 'Pagó una parte',
   pago_parcial_anulado: 'Se anuló un pago de una parte',
+  persona_a_caja: 'Mandó una persona sola a caja',
+  persona_devuelta: 'Caja devolvió a una persona',
+  persona_cancelada: 'Canceló el envío de una persona',
   mesa_cambiada: 'Cambió de mesa',
   comanda_liberada: 'Liberó la mesa',
   comandas_unidas: 'Unió comandas',
@@ -346,6 +349,15 @@ export default function Pedidos() {
     setEnviandoCobro(false);
     setCobroError(error);
     if (!error) setVerCobro(false);
+  };
+
+  /** Una persona se va antes: se manda sola a caja y la mesa sigue abierta. */
+  const mandarPersona = (persona: PersonaDivision, indice: number) =>
+    guardarCobro(pedido => mandarPersonaACaja(pedido, persona, indice, actor));
+  /** Cancelar una persona que todavía no pagó, o descartar el aviso de una que caja devolvió. */
+  const sacarEnvio = (envioId: string) => {
+    const error = guardarCobro(pedido => cancelarEnvio(pedido, envioId, actor));
+    if (error) setPedidoError(error);
   };
 
   /** Pasa la comanda entera a otra mesa libre; la de antes queda libre. Se aplica sobre lo guardado. */
@@ -677,6 +689,39 @@ export default function Pedidos() {
                   </p>
                 )}
                 {pedidoError && <p role="alert" className="mt-3 text-sm text-red-600">{pedidoError}</p>}
+                {Boolean(selectedPedido.envios_caja?.length) && !esBorrador && (
+                  <div role="status" className="mt-3 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                    <p className="font-semibold">Personas que mandaste a caja</p>
+                    <ul className="mt-1.5 space-y-1.5">
+                      {selectedPedido.envios_caja!.map(envio => {
+                        const pagado = (selectedPedido.pagos_parciales || []).find(p => p.propuesta_id === envio.id);
+                        return (
+                          <li key={envio.id} className="rounded-lg bg-white/70 px-2.5 py-1.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold">{pagado ? '✓ ' : ''}{envio.persona}</span>
+                              <span>
+                                {pagado
+                                  ? `Pagó $${pagado.total.toLocaleString('es-AR')}`
+                                  : envio.estado === 'devuelto'
+                                    ? 'Caja lo devolvió'
+                                    : `$${envio.subtotal.toLocaleString('es-AR')} · ${nombreMedio(envio.metodo_pago)} · en caja`}
+                              </span>
+                            </div>
+                            {envio.estado === 'devuelto' && !pagado && (
+                              <div className="mt-1 flex items-center justify-between gap-2 text-red-700">
+                                <span>Motivo: <strong>{envio.motivo}</strong>. Corregí y volvé a mandarlo.</span>
+                                <button type="button" onClick={() => sacarEnvio(envio.id)} className="shrink-0 font-semibold underline">Entendido</button>
+                              </div>
+                            )}
+                            {envio.estado === 'en_caja' && !envioCobrado(selectedPedido, envio.id) && (
+                              <button type="button" onClick={() => sacarEnvio(envio.id)} className="mt-0.5 font-semibold text-blue-700 underline">Cancelar (ya no va a caja)</button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
                 {selectedPedido.solicitud_cobro && !esBorrador && (() => {
                   const solicitud = selectedPedido.solicitud_cobro;
                   if (!solicitud) return null;
@@ -1188,6 +1233,7 @@ export default function Pedidos() {
           onCerrar={() => setVerCobro(false)}
           onConfirmar={solicitarCobro}
           onConfirmarDividido={solicitarCobroDividido}
+          onMandarPersona={mandarPersona}
         />
       )}
 

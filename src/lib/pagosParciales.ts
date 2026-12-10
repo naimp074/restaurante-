@@ -1,5 +1,5 @@
-import type { MetodoPago, Pago, PagoParcialComanda, Pedido, PedidoItem, PropuestaDivision, RepartoMixto, SolicitudCobro, UnidadesPagadas } from './types';
-import { cobroEnCurso, conEvento, conTotales, itemsSinEnviar, marcarPagada, type Actor } from './cobroComanda';
+import type { EnvioPersona, MetodoPago, Pago, PagoParcialComanda, Pedido, PedidoItem, PropuestaDivision, RepartoMixto, SolicitudCobro, UnidadesPagadas } from './types';
+import { cobroEnCurso, conEvento, conTotales, itemSinEnviar, itemsSinEnviar, marcarPagada, type Actor } from './cobroComanda';
 import { loadDemoPedidos, saveDemoPedidos } from './demoStore';
 import { loadPagos, savePagos } from './pagosStore';
 import { loadCajasDiarias, saveCajasDiarias } from './cajaStore';
@@ -404,7 +404,7 @@ export const unidadesAsignadas = (personas: Pick<PersonaDivision, 'items'>[], it
 
 /** Lo que todavía nadie anotó (ni pagó). */
 export const sinAsignar = (pedido: Pedido, personas: Pick<PersonaDivision, 'items'>[]) =>
-  itemsPorPagar(pedido)
+  itemsLibresParaDividir(pedido)
     .map(({ item, libres }) => ({ item, libres: unidades(libres - unidadesAsignadas(personas, item.id)) }))
     .filter(fila => fila.libres > CASI_NADA);
 
@@ -419,11 +419,11 @@ export const errorDivision = (pedido: Pedido, personas: PersonaDivision[]): stri
     if (!mediosPorPersona.some(m => m.id === p.metodo_pago)) return `Elegí cómo paga ${nombre}.`;
     if (p.items.some(i => !Number.isFinite(i.cantidad) || i.cantidad < 0)) return 'Revisá las cantidades.';
   }
-  for (const { item, libres } of itemsPorPagar(pedido)) {
+  for (const { item, libres } of itemsLibresParaDividir(pedido)) {
     const asignadas = unidadesAsignadas(personas, item.id);
     if (asignadas > libres + CASI_NADA) return `${item.producto?.nombre || 'Un producto'}: hay ${textoCantidad(libres)} y anotaste ${textoCantidad(asignadas)}.`;
   }
-  const libresIds = new Set(itemsPorPagar(pedido).map(f => f.item.id));
+  const libresIds = new Set(itemsLibresParaDividir(pedido).map(f => f.item.id));
   if (personas.some(p => p.items.some(i => i.cantidad > CASI_NADA && !libresIds.has(i.item_id)))) {
     return 'Uno de los productos ya no está en la comanda o ya se pagó.';
   }
@@ -446,6 +446,7 @@ export const nuevaSolicitudDividida = (
 ): Pedido => {
   if (cerrada(pedido)) throw new Error('La comanda ya está cerrada.');
   if (cobroEnCurso(pedido)) throw new Error('Esta comanda ya tiene un pedido de cobro en caja.');
+  if (enviosEnCaja(pedido).length) throw new Error(mensajeHayEnvios(pedido));
   if (!itemsPorPagar(pedido).length) throw new Error('La comanda no tiene productos para cobrar.');
   if (itemsSinEnviar(pedido).length) throw new Error('Hay productos sin enviar a cocina. Enviálos o sacalos antes de pedir el cobro.');
   const problema = errorDivision(pedido, personas);
@@ -484,9 +485,9 @@ export const divisionEnCaja = (pedido: Pedido): PropuestaDivision[] =>
   (cobroEnCurso(pedido) && pedido.solicitud_cobro?.estado === 'solicitado' ? pedido.solicitud_cobro.division : undefined) || [];
 
 /** Personas de la división que todavía no pagaron (si se anula su pago, vuelven a aparecer). */
-export const propuestasPendientes = (pedido: Pedido) => {
+export const propuestasPendientes = (pedido: Pedido): PropuestaDivision[] => {
   const cobradas = new Set((pedido.pagos_parciales || []).map(p => p.propuesta_id).filter(Boolean));
-  return divisionEnCaja(pedido).filter(d => !cobradas.has(d.id));
+  return [...enviosEnCaja(pedido), ...divisionEnCaja(pedido).filter(d => !cobradas.has(d.id))];
 };
 
 /** Lo que anotó la moza, ajustado a lo que hoy queda sin pagar (por si caja ya cobró algo distinto). */
@@ -524,7 +525,7 @@ const partes = (total: number, n: number) => {
  */
 export const repartirEnPartesIguales = (pedido: Pedido, n: number, actuales: PersonaDivision[] = []): PersonaDivision[] => {
   const cuantas = Math.max(2, Math.floor(n));
-  const porItem = itemsPorPagar(pedido).map(({ item, libres }) => ({ item_id: item.id, cantidades: partes(libres, cuantas) }));
+  const porItem = itemsLibresParaDividir(pedido).map(({ item, libres }) => ({ item_id: item.id, cantidades: partes(libres, cuantas) }));
   return Array.from({ length: cuantas }, (_, i) => ({
     persona: actuales[i]?.persona || '',
     metodo_pago: actuales[i]?.metodo_pago ?? null,
@@ -551,4 +552,101 @@ export const parteIgualDeLoQueFalta = (pedido: Pedido, faltan: number): Unidades
   return itemsPorPagar(pedido)
     .map(({ item, libres }) => ({ item_id: item.id, cantidad: n === 1 ? libres : unidades(libres / n) }))
     .filter(x => x.cantidad > CASI_NADA);
+};
+
+/* ---------- La moza manda personas sueltas a caja ---------- */
+
+const cobradasIds = (pedido: Pedido) => new Set((pedido.pagos_parciales || []).map(p => p.propuesta_id).filter(Boolean));
+
+/** Personas que la moza mandó solas a caja y caja todavía no cobró ni devolvió. */
+export const enviosEnCaja = (pedido: Pedido): EnvioPersona[] => {
+  if (cerrada(pedido)) return [];
+  const cobradas = cobradasIds(pedido);
+  return (pedido.envios_caja || []).filter(e => e.estado === 'en_caja' && !cobradas.has(e.id));
+};
+
+/** Las que caja devolvió (con el motivo), para que la moza las vea. */
+export const enviosDevueltos = (pedido: Pedido) => (pedido.envios_caja || []).filter(e => e.estado === 'devuelto');
+
+/** Si caja ya le cobró a esa persona. */
+export const envioCobrado = (pedido: Pedido, envioId: string) => cobradasIds(pedido).has(envioId);
+
+/** Unidades de un producto reservadas para personas que están en caja. */
+export const unidadesReservadas = (pedido: Pedido, itemId: string) =>
+  unidades(enviosEnCaja(pedido).reduce((suma, e) => suma + e.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0), 0));
+
+/** Lo que queda por repartir: sin lo pagado ni lo que ya está en caja para otra persona. */
+export const itemsLibresParaDividir = (pedido: Pedido) =>
+  itemsPorPagar(pedido)
+    .map(({ item, libres }) => ({ item, libres: unidades(libres - unidadesReservadas(pedido, item.id)) }))
+    .filter(fila => fila.libres > CASI_NADA);
+
+const mensajeHayEnvios = (pedido: Pedido) => {
+  const nombres = enviosEnCaja(pedido).map(e => e.persona).join(', ');
+  return `${nombres} ${enviosEnCaja(pedido).length === 1 ? 'está' : 'están'} en caja. Mandá a los que faltan de a uno, o esperá que caja ${enviosEnCaja(pedido).length === 1 ? 'la cobre' : 'los cobre'}.`;
+};
+
+/** Qué falta para poder mandar a esa persona sola, o null si se puede. */
+export const errorEnvioPersona = (pedido: Pedido, persona: PersonaDivision, nombre: string): string | null => {
+  if (cerrada(pedido)) return 'La comanda ya está cerrada.';
+  if (cobroEnCurso(pedido)) return 'La mesa ya tiene un pedido de cobro en caja.';
+  const items = persona.items.filter(i => i.cantidad > CASI_NADA);
+  if (!items.length) return `Elegí qué paga ${nombre}.`;
+  if (!persona.metodo_pago || !mediosPorPersona.some(m => m.id === persona.metodo_pago)) return `Elegí cómo paga ${nombre}.`;
+  const libres = new Map(itemsLibresParaDividir(pedido).map(f => [f.item.id, f]));
+  for (const i of items) {
+    const fila = libres.get(i.item_id);
+    if (!fila) return 'Uno de los productos ya se pagó o ya está en caja para otra persona.';
+    if (i.cantidad > fila.libres + CASI_NADA) return `${fila.item.producto?.nombre || 'Un producto'}: quedan ${textoCantidad(fila.libres)} y elegiste ${textoCantidad(i.cantidad)}.`;
+    if (itemSinEnviar(fila.item, pedido)) return `${fila.item.producto?.nombre || 'Un producto'} todavía no se mandó a cocina.`;
+  }
+  return null;
+};
+
+/**
+ * La moza manda a una persona sola a caja (ej: se va antes). La mesa sigue abierta: se pueden seguir
+ * agregando productos y mandar a otras personas. Lo de esta persona queda reservado.
+ */
+export const mandarPersonaACaja = (pedido: Pedido, persona: PersonaDivision, indice: number, actor: Actor, at = new Date().toISOString()): Pedido => {
+  const nombre = persona.persona.trim() || `Persona ${indice + 1}`;
+  const problema = errorEnvioPersona(pedido, persona, nombre);
+  if (problema) throw new Error(problema);
+  const items = persona.items.filter(i => i.cantidad > CASI_NADA).map(i => ({ item_id: i.item_id, cantidad: unidades(i.cantidad) }));
+  const envio: EnvioPersona = {
+    id: nuevoId('env'),
+    persona: nombre,
+    items,
+    metodo_pago: persona.metodo_pago as MetodoPago,
+    subtotal: subtotalSeleccion(pedido, items),
+    estado: 'en_caja',
+    enviado_at: at,
+    enviado_por_id: actor.id || '',
+    enviado_por_nombre: actor.nombre,
+  };
+  const actualizado: Pedido = { ...pedido, envios_caja: [...(pedido.envios_caja || []), envio], updated_at: at };
+  return conEvento(actualizado, actor, 'persona_a_caja', `${nombre}: ${pesos(envio.subtotal)} ${nombresMetodo[envio.metodo_pago]}`, at);
+};
+
+/** La moza se arrepiente antes de que caja cobre: los productos vuelven a quedar libres. */
+export const cancelarEnvio = (pedido: Pedido, envioId: string, actor: Actor, at = new Date().toISOString()): Pedido => {
+  const envio = (pedido.envios_caja || []).find(e => e.id === envioId);
+  if (!envio) throw new Error('Ese envío ya no está.');
+  if (envioCobrado(pedido, envioId)) throw new Error(`Caja ya le cobró a ${envio.persona}.`);
+  const actualizado: Pedido = { ...pedido, envios_caja: (pedido.envios_caja || []).filter(e => e.id !== envioId), updated_at: at };
+  return envio.estado === 'en_caja' ? conEvento(actualizado, actor, 'persona_cancelada', `${envio.persona} ya no va a caja`, at) : actualizado;
+};
+
+/** Caja devuelve a la persona (algo está mal): la moza lo ve con el motivo y lo puede volver a mandar. */
+export const devolverEnvio = (pedido: Pedido, envioId: string, actor: Actor, motivo: string, at = new Date().toISOString()): Pedido => {
+  const envio = (pedido.envios_caja || []).find(e => e.id === envioId);
+  if (!envio || envio.estado !== 'en_caja') throw new Error('Esa persona ya no está en caja.');
+  if (envioCobrado(pedido, envioId)) throw new Error(`Ya le cobraste a ${envio.persona}. Para devolverlo, anulá ese pago.`);
+  const texto = motivo.trim();
+  if (!texto) throw new Error('Escribí por qué lo devolvés, así la moza sabe qué corregir.');
+  const actualizado: Pedido = {
+    ...pedido,
+    envios_caja: (pedido.envios_caja || []).map(e => (e.id === envioId ? { ...e, estado: 'devuelto' as const, devuelto_at: at, devuelto_por: actor.nombre, motivo: texto } : e)),
+    updated_at: at,
+  };
+  return conEvento(actualizado, actor, 'persona_devuelta', `${envio.persona}: ${texto}`, at);
 };

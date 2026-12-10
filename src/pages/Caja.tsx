@@ -23,7 +23,7 @@ import { useStore, withStoreTransaction, writeStore } from '../lib/storeSync';
 import { calcularAjusteLista, useListasPrecios } from '../lib/listasPreciosStore';
 import { loadCajasDiarias, saveCajasDiarias, useCajas } from '../lib/cajaStore';
 import { loadPagos, savePagos, usePagos } from '../lib/pagosStore';
-import { anularPagoParcial, divisionEnCaja, tienePagosParciales, totalPorPagar } from '../lib/pagosParciales';
+import { anularPagoParcial, devolverEnvio, divisionEnCaja, enviosEnCaja, tienePagosParciales, totalPorPagar } from '../lib/pagosParciales';
 import { DividirCuenta } from '../components/DividirCuenta';
 import { sincronizarEstadoMesa } from '../lib/mesasStore';
 import { tomarPedidoACobrar } from '../lib/mesaAAbrir';
@@ -233,7 +233,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
   const [avisoSolicitud, setAvisoSolicitud] = useState('');
   // Lo que dice el ticket impreso: mientras exista, el cobro tiene que ser exactamente eso.
   const fijado = selectedPedido ? importeFijado(selectedPedido) : null;
-  const modoDividir = Boolean(selectedPedido && (dividiendo || tienePagosParciales(selectedPedido) || divisionEnCaja(selectedPedido).length > 0));
+  const modoDividir = Boolean(selectedPedido && (dividiendo || tienePagosParciales(selectedPedido) || divisionEnCaja(selectedPedido).length > 0 || enviosEnCaja(selectedPedido).length > 0));
 
   useEffect(() => {
     if (modoDemo) return;
@@ -243,18 +243,23 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
 
   // Lo pagado en la app de PedidosYa no pasa por esta caja (ver pedidosExternos.ts).
   // Lo que pidió cobrar el salón va primero, el más viejo arriba.
+  // Una mesa pide cobro si la moza mandó la cuenta, o si mandó a alguna persona suelta.
+  const pideCobro = (p: Pedido) => cobroEnCurso(p) || enviosEnCaja(p).length > 0;
+  const desdeCuando = (p: Pedido) => (cobroEnCurso(p)
+    ? p.solicitud_cobro!.solicitada_at
+    : enviosEnCaja(p).map(e => e.enviado_at).sort()[0] || '');
   const pedidosPorCobrar = pedidos
     .filter(p => p.total > 0 && cobraEnCaja(p))
     .map((pedido, orden) => ({ pedido, orden }))
     .sort((a, b) => {
-      const ea = cobroEnCurso(a.pedido) ? a.pedido.solicitud_cobro!.solicitada_at : '';
-      const eb = cobroEnCurso(b.pedido) ? b.pedido.solicitud_cobro!.solicitada_at : '';
+      const ea = desdeCuando(a.pedido);
+      const eb = desdeCuando(b.pedido);
       if (ea && eb) return ea.localeCompare(eb);
       if (ea || eb) return ea ? -1 : 1;
       return a.orden - b.orden;
     })
     .map(({ pedido }) => pedido);
-  const solicitudesActivas = pedidosPorCobrar.filter(cobroEnCurso).length;
+  const solicitudesActivas = pedidosPorCobrar.filter(pideCobro).length;
   const cajaAbierta = cajas.find(caja => caja.fecha === todayKey() && caja.estado === 'abierta') || null;
   // Una caja de una jornada anterior que quedó abierta: hay que cerrarla antes de abrir la de hoy.
   const cajaPendiente = cajaAbierta ? null : cajaAbiertaActual(cajas);
@@ -1683,11 +1688,15 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
               <button
                 key={pedido.id}
                 onClick={() => selectPedido(pedido)}
-                className={`w-full p-3 text-left hover:bg-slate-50 transition-colors ${selectedPedido?.id === pedido.id ? 'bg-amber-50 border-l-2 border-amber-500' : cobroEnCurso(pedido) ? 'bg-amber-50/40 border-l-2 border-amber-300' : ''}`}
+                className={`w-full p-3 text-left hover:bg-slate-50 transition-colors ${selectedPedido?.id === pedido.id ? 'bg-amber-50 border-l-2 border-amber-500' : pideCobro(pedido) ? 'bg-amber-50/40 border-l-2 border-amber-300' : ''}`}
               >
                 <div className="flex justify-between items-start gap-2">
                   <span className="font-semibold text-slate-800 text-sm">{getMesaLabel(pedido)}</span>
-                  {pedido.solicitud_cobro ? (
+                  {!cobroEnCurso(pedido) && enviosEnCaja(pedido).length > 0 ? (
+                    <span className="text-xs px-2 py-0.5 rounded-full font-medium border whitespace-nowrap bg-amber-100 text-amber-800 border-amber-200">
+                      {enviosEnCaja(pedido).length === 1 ? 'Cobrar a 1 persona' : `Cobrar a ${enviosEnCaja(pedido).length} personas`}
+                    </span>
+                  ) : pedido.solicitud_cobro ? (
                     <span className={`text-xs px-2 py-0.5 rounded-full font-medium border whitespace-nowrap ${estadoCobroConfig[estadoCobro(pedido)].clase}`}>
                       {estadoCobroConfig[estadoCobro(pedido)].label}
                     </span>
@@ -1700,6 +1709,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                 <div className="text-xs text-slate-500 mt-0.5">
                   {pedido.empleado?.nombre}
                   {cobroEnCurso(pedido) && pedido.solicitud_cobro && ` · ${pedido.solicitud_cobro.division?.length ? 'Cuenta dividida' : nombreMedio(pedido.solicitud_cobro.metodo_pago)} · ${new Date(pedido.solicitud_cobro.solicitada_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}`}
+                  {!cobroEnCurso(pedido) && enviosEnCaja(pedido).length > 0 && ` · ${enviosEnCaja(pedido).map(e => e.persona).join(', ')} · la mesa sigue`}
                 </div>
                 <div className="flex justify-between mt-1">
                   <span className="text-xs text-slate-400">
@@ -1863,6 +1873,7 @@ export default function Caja({ vista = 'caja', apartadoInicial = 'dia' }: CajaPr
                   actor={actor}
                   onCobrado={alCobrarParte}
                   onAnulado={alAnularParte}
+                  onDevolverEnvio={(envioId, motivo) => guardarSolicitud(pedido => devolverEnvio(pedido, envioId, actor, motivo)).error || null}
                   onSalir={() => setDividiendo(false)}
                 />
               ) : (<>

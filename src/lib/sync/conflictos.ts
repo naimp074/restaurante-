@@ -139,6 +139,27 @@ const fusionarPagosParciales = (local: unknown, remoto: unknown, base: unknown) 
   });
 };
 
+/**
+ * Personas mandadas sueltas a caja: se juntan las de los dos equipos. Una que un equipo sacó (la moza la
+ * canceló o ya la descartó) queda afuera; si uno la tiene "en caja" y el otro "devuelta", gana la devolución.
+ */
+const fusionarEnvios = (local: unknown, remoto: unknown, base: unknown) => {
+  const lista = (valor: unknown) => (Array.isArray(valor) ? valor.filter(esRegistro) : []);
+  const porId = (valor: unknown) => new Map(lista(valor).map(e => [String(e.id), e]));
+  const enBase = porId(base);
+  const enLocal = porId(local);
+  const enRemoto = porId(remoto);
+  const resultado: Record<string, unknown>[] = [];
+  new Set([...enRemoto.keys(), ...enLocal.keys()]).forEach(id => {
+    const l = enLocal.get(id);
+    const r = enRemoto.get(id);
+    if (!(l && r) && enBase.has(id)) return; // Un equipo lo sacó.
+    if (l && r) resultado.push(l.estado === 'devuelto' ? l : r);
+    else resultado.push((l || r)!);
+  });
+  return resultado;
+};
+
 const resolverPedido = (local: unknown, remoto: unknown, base: unknown): Resolucion => {
   if (!esRegistro(remoto)) return { valor: remoto };
   if (!esRegistro(local)) return { valor: remoto };
@@ -161,6 +182,9 @@ const resolverPedido = (local: unknown, remoto: unknown, base: unknown): Resoluc
   fusion.historial = fusionarHistorial(local.historial, remoto.historial);
   if (local.pagos_parciales || remoto.pagos_parciales) {
     fusion.pagos_parciales = fusionarPagosParciales(local.pagos_parciales, remoto.pagos_parciales, esRegistro(base) ? base.pagos_parciales : undefined);
+  }
+  if (local.envios_caja || remoto.envios_caja) {
+    fusion.envios_caja = fusionarEnvios(local.envios_caja, remoto.envios_caja, esRegistro(base) ? base.envios_caja : undefined);
   }
   // Si un equipo marcó "entregado" y el otro mandó un agregado, cocina tiene que seguir viéndola.
   fusion.estado = estadoSegunCocina(fusion as unknown as Pedido);

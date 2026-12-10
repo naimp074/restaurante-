@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 const compiled = await build({
   stdin: {
     contents: `export * from './src/lib/pagosParciales';
-      export { bloqueoItemPagado, corregirItemPendiente, anularItem, cambiarPrecioItem } from './src/lib/cobroComanda';
+      export { bloqueoItemPagado, corregirItemPendiente, anularItem, cambiarPrecioItem, nuevaSolicitud } from './src/lib/cobroComanda';
       export { resolverConflicto } from './src/lib/sync/conflictos';
       export { cuentaCajaDiaId, cuentaBancoId } from './src/lib/finance';
       export { dayKey } from './src/lib/fechas';`,
@@ -316,4 +316,97 @@ test('las cantidades se muestran como fracciones', () => {
   // En el ticket: "2x Coca-Cola" como siempre, o "½ Pizza" si es una parte.
   assert.equal(api.cantidadYProducto(2, 'Coca-Cola'), '2x Coca-Cola');
   assert.equal(api.cantidadYProducto(0.5, 'Pizza'), '½ Pizza');
+});
+
+
+// ---------- Personas sueltas a caja (se van antes) ----------
+
+const pablo = { persona: 'Pablo', items: [{ item_id: 'avocado', cantidad: 1 }, { item_id: 'coca', cantidad: 1 }], metodo_pago: 'efectivo' };
+const ana = { persona: 'Ana', items: [{ item_id: 'light', cantidad: 1 }], metodo_pago: 'debito' };
+
+test('la moza manda a Pablo solo a caja: la mesa sigue abierta y lo suyo queda reservado', () => {
+  const p = api.mandarPersonaACaja(pedido(), pablo, 0, moza);
+  assert.equal(p.solicitud_cobro, undefined, 'no es un pedido de cobro de la mesa');
+  assert.deepEqual(api.enviosEnCaja(p).map(e => [e.persona, e.subtotal, e.metodo_pago]), [['Pablo', 14000, 'efectivo']]);
+  assert.equal(api.unidadesReservadas(p, 'coca'), 1);
+  // Para repartir entre los demás quedan: light, 1 coca, pizza.
+  assert.deepEqual(api.itemsLibresParaDividir(p).map(f => [f.item.id, f.libres]), [['light', 1], ['coca', 1], ['pizza', 1]]);
+  // Lo de Pablo no se puede cambiar mientras está en caja; lo demás sí.
+  assert.match(api.bloqueoItemPagado(p, 'avocado'), /en caja para cobrarle a Pablo/);
+  assert.equal(api.bloqueoItemPagado(p, 'pizza'), null);
+  assert.match(p.historial.at(-1).detalle, /Pablo: \$14\.000 Efectivo/);
+});
+
+test('se pueden mandar varias personas sueltas a la vez, sin pisarse los productos', () => {
+  let p = api.mandarPersonaACaja(pedido(), pablo, 0, moza);
+  p = api.mandarPersonaACaja(p, ana, 1, moza);
+  assert.deepEqual(api.enviosEnCaja(p).map(e => e.persona), ['Pablo', 'Ana']);
+  // Otra persona no puede llevarse lo reservado.
+  assert.match(api.errorEnvioPersona(p, { persona: 'Lu', items: [{ item_id: 'avocado', cantidad: 1 }], metodo_pago: 'efectivo' }, 'Lu'), /ya está en caja para otra persona/);
+  assert.match(api.errorEnvioPersona(p, { persona: 'Lu', items: [{ item_id: 'coca', cantidad: 2 }], metodo_pago: 'efectivo' }, 'Lu'), /quedan 1 y elegiste 2/);
+  assert.match(api.errorEnvioPersona(p, { persona: 'Lu', items: [{ item_id: 'pizza', cantidad: 1 }], metodo_pago: null }, 'Lu'), /Elegí cómo paga Lu/);
+  // Mientras haya gente en caja no se manda la mesa entera.
+  assert.throws(() => api.nuevaSolicitud(p, 'efectivo', moza), /Pablo, Ana están en caja/);
+  assert.throws(() => api.nuevaSolicitudDividida(p, [{ persona: 'Lu', items: [{ item_id: 'coca', cantidad: 1 }, { item_id: 'pizza', cantidad: 1 }], metodo_pago: 'efectivo' }, { persona: 'X', items: [], metodo_pago: 'efectivo' }], moza), /en caja/);
+});
+
+test('caja cobra a cada persona enviada; la mesa sigue abierta y se cierra con el último pago', () => {
+  let p = api.mandarPersonaACaja(pedido(), pablo, 0, moza);
+  p = api.mandarPersonaACaja(p, ana, 1, moza);
+  put('demo-pedidos', [p]);
+  const [envPablo] = api.propuestasPendientes(pedidoGuardado());
+  assert.equal(envPablo.persona, 'Pablo');
+  const r1 = cobrar('Pablo', api.seleccionDePropuesta(pedidoGuardado(), envPablo), 'efectivo', { propuesta_id: envPablo.id });
+  assert.equal(r1.cerrado, false);
+  assert.notEqual(pedidoGuardado().estado, 'cobrado');
+  assert.deepEqual(api.enviosEnCaja(pedidoGuardado()).map(e => e.persona), ['Ana']);
+  assert.equal(api.bloqueoItemPagado(pedidoGuardado(), 'light') !== null, true);
+  const envAna = api.propuestasPendientes(pedidoGuardado())[0];
+  cobrar('Ana', api.seleccionDePropuesta(pedidoGuardado(), envAna), 'debito', { propuesta_id: envAna.id });
+  assert.equal(api.enviosEnCaja(pedidoGuardado()).length, 0);
+  // Ya sin nadie en caja, la moza puede pedir el cobro del resto como siempre.
+  const conResto = api.nuevaSolicitud(pedidoGuardado(), 'transferencia', moza);
+  assert.equal(conResto.solicitud_cobro.estado, 'solicitado');
+  const { cerrado } = cobrar('Resto', [{ item_id: 'coca', cantidad: 1 }, { item_id: 'pizza', cantidad: 1 }], 'transferencia');
+  assert.equal(cerrado, true);
+  assert.equal(caja().total_ventas, 34000);
+});
+
+test('caja devuelve a una persona: la moza ve el motivo y los productos vuelven a quedar libres', () => {
+  const p = api.mandarPersonaACaja(pedido(), pablo, 0, moza);
+  const envio = api.enviosEnCaja(p)[0];
+  assert.throws(() => api.devolverEnvio(p, envio.id, cajera, '  '), /Escribí por qué/);
+  const devuelto = api.devolverEnvio(p, envio.id, cajera, 'Paga con tarjeta, no efectivo');
+  assert.equal(api.enviosEnCaja(devuelto).length, 0);
+  assert.deepEqual(api.enviosDevueltos(devuelto).map(e => [e.persona, e.motivo]), [['Pablo', 'Paga con tarjeta, no efectivo']]);
+  assert.equal(api.bloqueoItemPagado(devuelto, 'avocado'), null);
+  assert.equal(api.unidadesReservadas(devuelto, 'coca'), 0);
+  // La moza lo descarta (o lo vuelve a mandar).
+  const limpio = api.cancelarEnvio(devuelto, envio.id, moza);
+  assert.equal((limpio.envios_caja || []).length, 0);
+});
+
+test('la moza cancela un envío antes de que lo cobren; si ya lo cobraron, no', () => {
+  const p = api.mandarPersonaACaja(pedido(), pablo, 0, moza);
+  const envio = api.enviosEnCaja(p)[0];
+  const cancelado = api.cancelarEnvio(p, envio.id, moza);
+  assert.equal(api.enviosEnCaja(cancelado).length, 0);
+  assert.equal(cancelado.historial.at(-1).tipo, 'persona_cancelada');
+  put('demo-pedidos', [p]);
+  cobrar('Pablo', envio.items, 'efectivo', { propuesta_id: envio.id });
+  assert.throws(() => api.cancelarEnvio(pedidoGuardado(), envio.id, moza), /Caja ya le cobró a Pablo/);
+  assert.throws(() => api.devolverEnvio(pedidoGuardado(), envio.id, cajera, 'x'), /ya no está en caja|Ya le cobraste/);
+});
+
+test('dos equipos a la vez: la moza manda a otra persona mientras caja devuelve a Pablo, y no se pierde nada', () => {
+  const base = api.mandarPersonaACaja(pedido(), pablo, 0, moza);
+  const envio = api.enviosEnCaja(base)[0];
+  const enCaja = api.devolverEnvio(base, envio.id, cajera, 'Revisá el medio de pago');
+  const enMoza = api.mandarPersonaACaja(base, ana, 1, moza);
+  const { valor } = api.resolverConflicto('restaurant-demo-pedidos', enMoza, enCaja, base);
+  assert.deepEqual(valor.envios_caja.map(e => [e.persona, e.estado]).sort(), [['Ana', 'en_caja'], ['Pablo', 'devuelto']]);
+  // Y si la moza canceló a Pablo mientras caja lo devolvía, queda cancelado.
+  const cancelado = api.cancelarEnvio(base, envio.id, moza);
+  const r = api.resolverConflicto('restaurant-demo-pedidos', cancelado, enCaja, base).valor;
+  assert.deepEqual((r.envios_caja || []).map(e => e.persona), []);
 });
