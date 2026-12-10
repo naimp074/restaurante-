@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, FileText, Wallet, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, FileText, Plus, Trash2, Wallet, X } from 'lucide-react';
 import type { Gasto, Profile } from '../lib/types';
 import { useAuth } from '../contexts/AuthContext';
 import { useGastos } from '../lib/gastosStore';
 import { useUsuarios } from '../lib/usuariosStore';
 import { cuentaCajaDiaId, cuentaCajaGrandeId, cuentaBancoId, loadCuentasDinero } from '../lib/finance';
 import { dayKey } from '../lib/fechas';
-import { estadoDeCuenta, nombrePeriodo,nombreUsuario, pagarSueldo, pagosDeSueldo, periodoActual, type EstadoSueldo } from '../lib/sueldos';
+import { cajaAbiertaActual, efectivoEnCajaAbierta } from '../lib/esperadoCaja';
+import { loadCajasDiarias } from '../lib/cajaStore';
+import { estadoDeCuenta, nombrePeriodo, nombreUsuario, pagarSueldo, pagosDeSueldo, periodoActual, type EstadoSueldo } from '../lib/sueldos';
 
 const dinero = (valor: number) => `$${valor.toLocaleString('es-AR', { maximumFractionDigits: 2 })}`;
 const campo = 'w-full border border-slate-200 rounded-xl px-3 py-2.5 text-sm outline-none focus:border-amber-400 bg-white';
@@ -41,7 +43,9 @@ export function PagarSueldo({ usuarioInicial, fechaInicial, onCerrar }: { usuari
   const usuario = usuarios.find(u => u.id === usuarioId);
   const [monto, setMonto] = useState('');
   const [fecha, setFecha] = useState(fechaInicial || dayKey());
-  const [metodo, setMetodo] = useState<'efectivo' | 'transferencia'>('efectivo');
+  const [metodo, setMetodo] = useState<'efectivo' | 'transferencia' | 'partes'>('efectivo');
+  /** Pago en partes: de qué cuenta sale cada parte y cuánto. */
+  const [partes, setPartes] = useState<{ cuenta_id: string; monto: string }[]>([]);
   const [desdeCajaDia, setDesdeCajaDia] = useState(false);
   const [cuentaId, setCuentaId] = useState(cuentaCajaGrandeId);
   const [observaciones, setObservaciones] = useState('');
@@ -52,10 +56,35 @@ export function PagarSueldo({ usuarioInicial, fechaInicial, onCerrar }: { usuari
     setError('');
   };
 
-  const cambiarMetodo = (nuevo: 'efectivo' | 'transferencia') => {
+  const cajaAbierta = Boolean(cajaAbiertaActual(loadCajasDiarias()));
+  const hayEnCajon = cajaAbierta ? efectivoEnCajaAbierta(fecha) : 0;
+
+  const cambiarMetodo = (nuevo: 'efectivo' | 'transferencia' | 'partes') => {
     setMetodo(nuevo);
+    setError('');
+    if (nuevo === 'partes') {
+      // Arranca con lo más común: una parte de la caja del día (si está abierta) y otra de la caja grande.
+      if (!partes.length) setPartes([{ cuenta_id: cajaAbierta ? cuentaCajaDiaId : cuentaCajaGrandeId, monto: '' }, { cuenta_id: cajaAbierta ? cuentaCajaGrandeId : cuentaBancoId, monto: '' }]);
+      return;
+    }
     setCuentaId(nuevo === 'efectivo' ? cuentaCajaGrandeId : cuentaBancoId);
     if (nuevo === 'transferencia') setDesdeCajaDia(false);
+  };
+
+  /** No alcanza lo del cajón: lo que hay sale de la caja del día y el resto de la caja grande. */
+  const completarConCajaGrande = () => {
+    const delCajon = Math.floor(hayEnCajon * 100) / 100;
+    setPartes([
+      { cuenta_id: cuentaCajaDiaId, monto: String(delCajon) },
+      { cuenta_id: cuentaCajaGrandeId, monto: String(Math.round((montoNum - delCajon) * 100) / 100) },
+    ]);
+    setMetodo('partes');
+    setError('');
+  };
+
+  const cambiarParte = (indice: number, cambio: Partial<{ cuenta_id: string; monto: string }>) => {
+    setPartes(prev => prev.map((p, i) => (i === indice ? { ...p, ...cambio } : p)));
+    setError('');
   };
 
   const confirmar = () => {
@@ -69,10 +98,11 @@ export function PagarSueldo({ usuarioInicial, fechaInicial, onCerrar }: { usuari
         concepto: `Sueldo ${nombreUsuario(usuario)} · ${fechaCorta(fecha)}`,
         monto: Number(monto),
         fecha,
-        metodo_pago: metodo,
+        metodo_pago: metodo === 'transferencia' ? 'transferencia' : 'efectivo',
         cuenta_id: cuentaId,
         desde_caja_dia: desdeCajaDia,
         cuenta_caja_dia_id: cuentaCajaDiaId,
+        partes: metodo === 'partes' ? partes.map(p => ({ cuenta_id: p.cuenta_id, monto: Number(p.monto) || 0 })) : undefined,
         observaciones,
         creado_por: user ? nombreUsuario(user) : undefined,
       });
@@ -84,6 +114,15 @@ export function PagarSueldo({ usuarioInicial, fechaInicial, onCerrar }: { usuari
 
   const montoNum = Number(monto) || 0;
   const cuentasMetodo = cuentas.filter(c => c.id !== cuentaCajaDiaId && (metodo === 'efectivo' ? c.tipo === 'efectivo' : c.tipo !== 'efectivo'));
+  // Para las partes: la caja del día (lo que hay en el cajón) y todas las demás cuentas.
+  const cuentasPartes = [
+    ...(cajaAbierta ? [{ id: cuentaCajaDiaId, nombre: `Caja del día · hay ${dinero(hayEnCajon)}` }] : []),
+    ...cuentas.filter(c => c.id !== cuentaCajaDiaId).map(c => ({ id: c.id, nombre: `${c.nombre} · ${dinero(c.saldo)}` })),
+  ];
+  const sumaPartes = Math.round(partes.reduce((s, p) => s + (Number(p.monto) || 0), 0) * 100) / 100;
+  const faltaPartes = Math.round((montoNum - sumaPartes) * 100) / 100;
+  const noAlcanzaCajon = metodo === 'efectivo' && desdeCajaDia && cajaAbierta && montoNum - hayEnCajon > 0.009;
+  const puedePagar = Boolean(usuario) && montoNum > 0 && (metodo !== 'partes' || Math.abs(faltaPartes) <= 0.009);
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-end sm:items-center justify-center z-[60] p-0 sm:p-4" onClick={onCerrar}>
@@ -145,26 +184,106 @@ export function PagarSueldo({ usuarioInicial, fechaInicial, onCerrar }: { usuari
             </p>
           )}
 
-          <div className="grid grid-cols-2 gap-2">
-            {(['efectivo', 'transferencia'] as const).map(opcion => (
+          <div className="grid grid-cols-3 gap-2">
+            {(['efectivo', 'transferencia', 'partes'] as const).map(opcion => (
               <button
                 key={opcion}
                 type="button"
+                aria-pressed={metodo === opcion}
                 onClick={() => cambiarMetodo(opcion)}
                 className={`py-2.5 rounded-xl border-2 text-sm font-medium ${metodo === opcion ? 'border-amber-400 bg-amber-50 text-amber-800' : 'border-slate-100 text-slate-600'}`}
               >
-                {opcion === 'efectivo' ? 'Efectivo' : 'Transferencia'}
+                {opcion === 'efectivo' ? 'Efectivo' : opcion === 'transferencia' ? 'Transferencia' : 'En partes'}
               </button>
             ))}
           </div>
 
+          {metodo === 'partes' && (
+            <div className="rounded-xl border border-slate-200 p-3 space-y-2">
+              <div>
+                <p className="text-sm font-semibold text-slate-800">¿De dónde sale cada parte?</p>
+                <p className="text-xs text-slate-500">Por ejemplo: lo que hay en la caja del día y el resto de la caja grande, o una parte en efectivo y otra por transferencia.</p>
+              </div>
+              {partes.map((parte, indice) => (
+                <div key={indice} className="space-y-1.5 rounded-lg bg-slate-50 p-2">
+                  <select
+                    aria-label={`Cuenta de la parte ${indice + 1}`}
+                    value={parte.cuenta_id}
+                    onChange={e => cambiarParte(indice, { cuenta_id: e.target.value })}
+                    className={campo}
+                  >
+                    {cuentasPartes.map(c => <option key={c.id} value={c.id}>{c.nombre}</option>)}
+                  </select>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm text-slate-500">$</span>
+                    <input
+                      aria-label={`Monto de la parte ${indice + 1}`}
+                      type="number"
+                      min="0"
+                      value={parte.monto}
+                      onChange={e => cambiarParte(indice, { monto: e.target.value })}
+                      placeholder="0"
+                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold outline-none focus:border-amber-400"
+                    />
+                    {partes.length > 2 && (
+                      <button type="button" aria-label={`Sacar la parte ${indice + 1}`} onClick={() => setPartes(prev => prev.filter((_, i) => i !== indice))} className="p-2 text-slate-400 hover:text-red-600">
+                        <Trash2 size={16} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPartes(prev => [...prev, { cuenta_id: cuentaBancoId, monto: faltaPartes > 0 ? String(faltaPartes) : '' }])}
+                  className="flex items-center gap-1 text-xs font-semibold text-amber-700 hover:underline"
+                >
+                  <Plus size={13} />Otra cuenta
+                </button>
+                {faltaPartes > 0.009 && partes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ultima = partes.length - 1;
+                      cambiarParte(ultima, { monto: String(Math.round(((Number(partes[ultima].monto) || 0) + faltaPartes) * 100) / 100) });
+                    }}
+                    className="text-xs font-semibold text-amber-700 hover:underline"
+                  >
+                    Completar la última con lo que falta
+                  </button>
+                )}
+              </div>
+              <p
+                aria-live="polite"
+                className={`rounded-lg px-3 py-2 text-sm font-semibold ${Math.abs(faltaPartes) <= 0.009 && montoNum > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}
+              >
+                {montoNum <= 0
+                  ? 'Primero poné el monto a pagar.'
+                  : Math.abs(faltaPartes) <= 0.009
+                    ? `Las partes suman ${dinero(sumaPartes)}: justo.`
+                    : faltaPartes > 0
+                      ? `Las partes suman ${dinero(sumaPartes)}: faltan ${dinero(faltaPartes)}.`
+                      : `Las partes suman ${dinero(sumaPartes)}: se pasan por ${dinero(-faltaPartes)}.`}
+              </p>
+            </div>
+          )}
+
           {metodo === 'efectivo' && (
             <label className="flex items-center gap-2 text-sm text-slate-700">
               <input type="checkbox" checked={desdeCajaDia} onChange={e => setDesdeCajaDia(e.target.checked)} className="accent-amber-500" />
-              Sale de la caja del día
+              Sale de la caja del día{cajaAbierta ? ` (hay ${dinero(hayEnCajon)})` : ''}
             </label>
           )}
-          {!(metodo === 'efectivo' && desdeCajaDia) && (
+          {noAlcanzaCajon && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+              <p>En la caja del día hay {dinero(hayEnCajon)}: no alcanza para {dinero(montoNum)}.</p>
+              <button type="button" onClick={completarConCajaGrande} className="mt-2 w-full rounded-lg bg-amber-500 px-3 py-2 text-sm font-semibold text-white hover:bg-amber-400">
+                Pagar {dinero(hayEnCajon)} de la caja del día y {dinero(Math.round((montoNum - hayEnCajon) * 100) / 100)} de la caja grande
+              </button>
+            </div>
+          )}
+          {metodo !== 'partes' && !(metodo === 'efectivo' && desdeCajaDia) && (
             <div>
               <label htmlFor="sueldo-cuenta" className="block text-sm font-medium text-slate-700 mb-1.5">Sale de</label>
               <select id="sueldo-cuenta" value={cuentaId} onChange={e => setCuentaId(e.target.value)} className={campo}>
@@ -180,7 +299,7 @@ export function PagarSueldo({ usuarioInicial, fechaInicial, onCerrar }: { usuari
         <div className="p-5 border-t border-slate-100">
           <button
             onClick={confirmar}
-            disabled={!usuario || montoNum <= 0}
+            disabled={!puedePagar}
             className="w-full py-3 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2"
           >
             <Check size={16} />
@@ -243,7 +362,9 @@ export function EstadoCuentaSueldo({ usuarioId, onCerrar, onPagar }: { usuarioId
                     ) : mes.pagos.map(pago => (
                       <div key={pago.id} className="flex items-center justify-between gap-3 text-sm">
                         <div className="min-w-0">
-                          <p className="text-slate-700">{new Date(`${pago.fecha}T00:00:00`).toLocaleDateString('es-AR')} · {pago.metodo_pago === 'transferencia' ? 'Transferencia' : 'Efectivo'} · {nombreCuenta(pago.cuenta_origen_id)}</p>
+                          <p className="text-slate-700">{new Date(`${pago.fecha}T00:00:00`).toLocaleDateString('es-AR')} · {pago.metodo_pago === 'mixto' && pago.pagos_divididos?.length
+                            ? `En partes: ${pago.pagos_divididos.map(parte => `${nombreCuenta(parte.cuenta_id)} ${dinero(parte.monto)}`).join(' + ')}`
+                            : `${pago.metodo_pago === 'transferencia' ? 'Transferencia' : 'Efectivo'} · ${nombreCuenta(pago.cuenta_origen_id)}`}</p>
                           {pago.observaciones && <p className="text-xs text-slate-400">{pago.observaciones}</p>}
                         </div>
                         <span className="font-semibold text-emerald-700 shrink-0">{dinero(pago.monto)}</span>
