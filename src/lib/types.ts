@@ -301,6 +301,8 @@ export interface Pedido {
    * hasta que se pagan todos los productos; con el último pago se cierra.
    */
   pagos_parciales?: PagoParcialComanda[];
+  /** Personas que la moza mandó sueltas a caja (ver EnvioPersona). */
+  envios_caja?: EnvioPersona[];
   /** Quién hizo qué con la comanda: envíos a cocina, correcciones, anulaciones y cobro. */
   historial?: EventoComanda[];
 }
@@ -365,6 +367,9 @@ export type TipoEventoComanda =
   | 'pago_anulado'
   | 'pago_parcial'
   | 'pago_parcial_anulado'
+  | 'persona_a_caja'
+  | 'persona_devuelta'
+  | 'persona_cancelada'
   | 'mesa_cambiada'
   | 'comanda_liberada'
   | 'comandas_unidas';
@@ -441,6 +446,20 @@ export interface PropuestaDivision {
   metodo_pago: MetodoPago;
   /** Lo que sumaban sus productos al pedir el cobro. */
   subtotal: number;
+}
+
+/**
+ * Una persona que la moza mandó sola a caja (ej: se va antes). La mesa sigue abierta para los demás;
+ * sus productos quedan reservados hasta que caja la cobra o la devuelve.
+ */
+export interface EnvioPersona extends PropuestaDivision {
+  estado: 'en_caja' | 'devuelto';
+  enviado_at: string;
+  enviado_por_id: string;
+  enviado_por_nombre: string;
+  devuelto_at?: string;
+  devuelto_por?: string;
+  motivo?: string;
 }
 
 /** Lo que pagó una persona de una cuenta dividida. */

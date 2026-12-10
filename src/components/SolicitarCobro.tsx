@@ -4,7 +4,7 @@ import type { MetodoPago, Pedido, RepartoMixto } from '../lib/types';
 import { errorReparto, mediosReparto, mediosSolicitud, totalReparto } from '../lib/cobroComanda';
 import { etiquetaPedido, numeroComanda } from '../lib/pedidosCanal';
 import { DetalleItem } from './OpcionesProducto';
-import { errorDivision, itemsPorPagar, nuevaPersona, type PersonaDivision } from '../lib/pagosParciales';
+import { enviosEnCaja, errorDivision, itemsLibresParaDividir, nuevaPersona, type PersonaDivision } from '../lib/pagosParciales';
 import DividirAlPedirCobro from './DividirAlPedirCobro';
 
 type Props = {
@@ -15,6 +15,8 @@ type Props = {
   onConfirmar: (metodo: MetodoPago, reparto?: RepartoMixto) => void;
   /** Cuenta dividida: cada persona con sus productos y su medio. */
   onConfirmarDividido: (personas: PersonaDivision[]) => void;
+  /** Manda a una persona sola a caja (se va antes). Devuelve el error, o '' si salió bien. */
+  onMandarPersona: (persona: PersonaDivision, indice: number) => string;
 };
 
 const plata = (monto: number) => `$${monto.toLocaleString('es-AR', { maximumFractionDigits: 2 })}`;
@@ -34,13 +36,18 @@ const leerMonto = (texto: string) => {
 const escribirMonto = (monto: number) => (monto > 0 ? String(monto).replace('.', ',') : '');
 
 /** La moza pide el cobro: elige el medio y lo manda a caja. No cobra ni cierra la comanda. */
-export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onConfirmar, onConfirmarDividido }: Props) {
-  const [dividir, setDividir] = useState(false);
+export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onConfirmar, onConfirmarDividido, onMandarPersona }: Props) {
+  const hayEnCaja = enviosEnCaja(pedido).length > 0;
+  // Si ya hay gente que pagó o que está en caja, se sigue dividiendo.
+  const [dividir, setDividir] = useState(() => hayEnCaja || (pedido.pagos_parciales || []).length > 0);
   const [personas, setPersonas] = useState<PersonaDivision[]>(() => [nuevaPersona(), nuevaPersona()]);
   const [activa, setActiva] = useState(0);
-  const problemaDivision = dividir ? errorDivision(pedido, personas) : null;
+  // Mientras haya personas en caja, la mesa entera no se manda: se sigue de a una.
+  const problemaDivision = hayEnCaja
+    ? `${enviosEnCaja(pedido).map(e => e.persona).join(', ')} ${enviosEnCaja(pedido).length === 1 ? 'está' : 'están'} en caja. Mandá a los demás de a uno con "Mandar solo a… a caja", o esperá que caja ${enviosEnCaja(pedido).length === 1 ? 'la cobre' : 'los cobre'}.`
+    : dividir ? errorDivision(pedido, personas) : null;
   // Se puede dividir aunque haya un solo producto: se comparte (media pizza cada uno).
-  const sePuedeDividir = itemsPorPagar(pedido).length > 0;
+  const sePuedeDividir = itemsLibresParaDividir(pedido).length > 0;
   const [metodo, setMetodo] = useState<MetodoPago | null>(null);
   const [montos, setMontos] = useState<Montos>(sinMontos);
   const items = (pedido.items || []).filter(item => item.estado !== 'cancelado');
@@ -55,7 +62,7 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
   const problemaMixto = esMixto ? errorReparto(reparto, pedido.total) : null;
   const sumaMixto = totalReparto(reparto);
   const resto = Math.round((pedido.total - sumaMixto) * 100) / 100;
-  const puedeEnviar = dividir ? !problemaDivision && !enviando : Boolean(metodo) && !problemaMixto && !enviando;
+  const puedeEnviar = hayEnCaja ? false : dividir ? !problemaDivision && !enviando : Boolean(metodo) && !problemaMixto && !enviando;
 
   /** Pone en ese medio lo que falta para llegar al total. */
   const completarCon = (medio: keyof RepartoMixto) => {
@@ -116,7 +123,7 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
           </div>}
 
           {dividir ? (
-            <DividirAlPedirCobro pedido={pedido} personas={personas} activa={activa} onCambiar={setPersonas} onActiva={setActiva} />
+            <DividirAlPedirCobro pedido={pedido} personas={personas} activa={activa} onCambiar={setPersonas} onActiva={setActiva} onMandarPersona={onMandarPersona} />
           ) : (<>
           <ul className="divide-y divide-slate-100 rounded-xl border border-slate-100">
             {items.map(item => (
@@ -204,7 +211,7 @@ export default function SolicitarCobro({ pedido, enviando, error, onCerrar, onCo
           )}
           </>)}
 
-          {dividir && problemaDivision && (
+          {(dividir || hayEnCaja) && problemaDivision && (
             <p className="text-xs text-slate-500">{problemaDivision}</p>
           )}
 

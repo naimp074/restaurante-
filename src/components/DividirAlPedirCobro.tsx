@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { Divide, Minus, Plus, Share2, Trash2, UserPlus } from 'lucide-react';
+import { Check, Divide, Minus, Plus, Send, Share2, Trash2, UserPlus } from 'lucide-react';
 import type { Pedido } from '../lib/types';
 import {
   CASI_NADA,
   compartirUnidad,
-  itemsPorPagar,
+  envioCobrado,
+  errorEnvioPersona,
+  itemsLibresParaDividir,
   mediosPorPersona,
   nuevaPersona,
   precioUnidad,
@@ -27,15 +29,35 @@ type Props = {
   activa: number;
   onCambiar: (personas: PersonaDivision[]) => void;
   onActiva: (indice: number) => void;
+  /** Manda a esa persona sola a caja. Devuelve el error, o '' si salió bien. */
+  onMandarPersona?: (persona: PersonaDivision, indice: number) => string;
 };
 
 /**
  * La moza reparte la cuenta antes de mandarla a caja: cada persona con sus productos y cómo paga.
  * Puede dividir todo en partes iguales con un toque, o compartir un producto entre varios (media pizza cada uno).
  */
-export default function DividirAlPedirCobro({ pedido, personas, activa, onCambiar, onActiva }: Props) {
+export default function DividirAlPedirCobro({ pedido, personas, activa, onCambiar, onActiva, onMandarPersona }: Props) {
   const persona = personas[activa];
-  const porPagar = itemsPorPagar(pedido);
+  // Sin lo ya pagado ni lo reservado para personas que están en caja.
+  const porPagar = itemsLibresParaDividir(pedido);
+  const envios = (pedido.envios_caja || []).filter(e => e.estado === 'en_caja');
+  const [enviada, setEnviada] = useState('');
+  const [errorEnvio, setErrorEnvio] = useState('');
+  const problemaEnvio = errorEnvioPersona(pedido, persona, nombrePersona(persona, activa));
+  /** La persona se va antes: se manda sola a caja y se saca de la lista; se sigue con los demás. */
+  const mandarSola = () => {
+    if (!onMandarPersona || problemaEnvio) return;
+    const nombre = nombrePersona(persona, activa);
+    const error = onMandarPersona(persona, activa);
+    if (error) { setErrorEnvio(error); return; }
+    setErrorEnvio('');
+    setEnviada(nombre);
+    setCompartiendo(null);
+    const quedan = personas.filter((_, i) => i !== activa);
+    onCambiar(quedan.length ? quedan : [nuevaPersona()]);
+    onActiva(0);
+  };
   const faltan = sinAsignar(pedido, personas);
   const totalSinAsignar = faltan.reduce((suma, f) => suma + f.libres * precioUnidad(f.item), 0);
   const subtotales = subtotalesDivision(pedido, personas);
@@ -87,6 +109,24 @@ export default function DividirAlPedirCobro({ pedido, personas, activa, onCambia
 
   return (
     <div className="space-y-4">
+      {envios.length > 0 && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50 p-3">
+          <p className="mb-1.5 text-xs font-semibold text-blue-800">Ya mandaste a caja</p>
+          <ul className="space-y-1 text-sm">
+            {envios.map(e => (
+              <li key={e.id} className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-800">{envioCobrado(pedido, e.id) ? '✓ ' : ''}{e.persona}</span>
+                <span className="text-xs text-slate-600">{envioCobrado(pedido, e.id) ? 'Pagó' : `${plata(e.subtotal)} · esperando en caja`}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {enviada && (
+        <p role="status" className="flex items-center gap-1.5 rounded-lg bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-800">
+          <Check size={16} />{enviada} ya está en caja. Seguí con los demás, o cerrá y la mesa sigue abierta.
+        </p>
+      )}
       {/* Partes iguales con un toque: todo lo que hay, dividido entre N. */}
       <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2">
         <Divide size={18} className="shrink-0 text-slate-500" />
@@ -260,6 +300,22 @@ export default function DividirAlPedirCobro({ pedido, personas, activa, onCambia
           <span>Paga {nombrePersona(persona, activa)}</span>
           <span className="text-emerald-700">{plata(subtotales[activa] || 0)}</span>
         </div>
+
+        {onMandarPersona && (
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={mandarSola}
+              disabled={Boolean(problemaEnvio)}
+              className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border-2 border-blue-500 bg-white text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:border-slate-200 disabled:text-slate-400"
+            >
+              <Send size={15} />Mandar solo a {nombrePersona(persona, activa)} a caja
+            </button>
+            <p className="text-center text-xs text-slate-500">
+              {errorEnvio || (problemaEnvio && persona.items.length ? problemaEnvio : 'Si se va antes: caja le cobra a esta persona y la mesa sigue abierta para los demás.')}
+            </p>
+          </div>
+        )}
       </div>
 
       <p

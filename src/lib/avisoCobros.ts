@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePedidos } from './demoStore';
 import { sonar } from './avisoPedidos';
-import { cobroEnCurso, estadoCobro } from './cobroComanda';
+import { cobroEnCurso, estadoCobro, personasEnCaja } from './cobroComanda';
 import { etiquetaPedido } from './pedidosCanal';
 import type { Pedido } from './types';
 
@@ -13,9 +13,13 @@ import type { Pedido } from './types';
 /** Caja: cuántas solicitudes esperan, y un pitido cuando entra una nueva. */
 export const useSolicitudesCobro = (activo: boolean) => {
   const pedidos = usePedidos();
-  const pendientes = activo ? pedidos.filter(p => cobroEnCurso(p) && p.solicitud_cobro?.estado === 'solicitado') : [];
+  const pendientes = activo ? pedidos.filter(p => (cobroEnCurso(p) && p.solicitud_cobro?.estado === 'solicitado') || personasEnCaja(p).length > 0) : [];
   const vistos = useRef<Set<string> | null>(null);
-  const clave = pendientes.map(p => p.solicitud_cobro!.id).join('|');
+  // Cada pedido de cobro y cada persona mandada suelta: suena por cada una que llega.
+  const clave = pendientes.flatMap(p => [
+    ...(cobroEnCurso(p) && p.solicitud_cobro?.estado === 'solicitado' ? [p.solicitud_cobro.id] : []),
+    ...(p.envios_caja || []).filter(e => e.estado === 'en_caja').map(e => e.id),
+  ]).join('|');
 
   useEffect(() => {
     const ids = new Set(clave ? clave.split('|') : []);
@@ -40,13 +44,29 @@ const avisoDe = (pedido: Pedido): AvisoMoza | null => {
   return null;
 };
 
+/** Personas que mandó sueltas a caja: cuando caja les cobra o las devuelve. */
+const avisosDeEnvios = (pedido: Pedido, userId: string): AvisoMoza[] => {
+  const mesa = etiquetaPedido(pedido);
+  const cobradas = new Set((pedido.pagos_parciales || []).map(p => p.propuesta_id).filter(Boolean));
+  return (pedido.envios_caja || [])
+    .filter(e => e.enviado_por_id === userId)
+    .flatMap((e): AvisoMoza[] => {
+      if (cobradas.has(e.id)) return [{ id: `${e.id}:pagada`, texto: `${mesa}: ${e.persona} pagó`, tono: 'ok' }];
+      if (e.estado === 'devuelto') return [{ id: `${e.id}:devuelta`, texto: `${mesa}: caja devolvió a ${e.persona}`, tono: 'error' }];
+      return [];
+    });
+};
+
 /** Moza: lo que caja resolvió de los cobros que pidió ella. */
 export const useAvisosMoza = (userId: string | undefined) => {
   const pedidos = usePedidos();
   const [avisos, setAvisos] = useState<AvisoMoza[]>([]);
   const vistos = useRef<Set<string> | null>(null);
   const actuales = userId
-    ? pedidos.filter(p => p.solicitud_cobro?.solicitada_por_id === userId).map(avisoDe).filter((a): a is AvisoMoza => Boolean(a))
+    ? [
+      ...pedidos.filter(p => p.solicitud_cobro?.solicitada_por_id === userId).map(avisoDe).filter((a): a is AvisoMoza => Boolean(a)),
+      ...pedidos.flatMap(p => avisosDeEnvios(p, userId)),
+    ]
     : [];
   const clave = actuales.map(a => a.id).join('|');
 

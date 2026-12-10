@@ -7,6 +7,7 @@ import {
   anularPagoParcial,
   CASI_NADA,
   divisionEnCaja,
+  enviosEnCaja,
   itemsPorPagar,
   parteIgualDeLoQueFalta,
   propuestasPendientes,
@@ -52,6 +53,8 @@ interface Props {
   actor: Actor;
   onCobrado: (pago: Pago, pedido: Pedido, cerrado: boolean) => void;
   onAnulado: (pedido: Pedido) => void;
+  /** Devolver a la moza una persona que mandó suelta. Devuelve el error, o null si salió bien. */
+  onDevolverEnvio?: (envioId: string, motivo: string) => string | null;
   onSalir: () => void;
 }
 
@@ -60,12 +63,24 @@ interface Props {
  * Cada persona es un cobro propio (con su ticket o su factura, a elección de la cajera). La mesa queda abierta
  * con lo que falta hasta el último pago.
  */
-export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, actor, onCobrado, onAnulado, onSalir }: Props) {
+export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, actor, onCobrado, onAnulado, onDevolverEnvio, onSalir }: Props) {
   const parciales = pedido.pagos_parciales || [];
   const porPagar = itemsPorPagar(pedido);
   const falta = totalPorPagar(pedido);
   const division = divisionEnCaja(pedido);
   const pendientes = propuestasPendientes(pedido);
+  // Personas que la moza mandó sueltas (la mesa sigue abierta para los demás).
+  const sueltas = new Set(enviosEnCaja(pedido).map(e => e.id));
+  const [devolviendo, setDevolviendo] = useState<{ id: string; motivo: string; error: string } | null>(null);
+  const confirmarDevolucion = () => {
+    if (!devolviendo || !onDevolverEnvio) return;
+    const problema = onDevolverEnvio(devolviendo.id, devolviendo.motivo);
+    if (problema) setDevolviendo({ ...devolviendo, error: problema });
+    else {
+      if (devolviendo.id === propuestaId) limpiar();
+      setDevolviendo(null);
+    }
+  };
   // Si la moza dividió la cuenta, arranca con su primera persona cargada.
   const [inicial] = useState(() => pendientes[0]);
   // O, si estaba cobrando partes iguales, con la parte que sigue.
@@ -226,7 +241,7 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-3">
         <h4 className="flex items-center gap-2 text-sm font-semibold text-slate-700"><Users size={16} />Dividir cuenta</h4>
-        {parciales.length === 0 && division.length === 0 && (
+        {parciales.length === 0 && division.length === 0 && sueltas.size === 0 && (
           <button type="button" onClick={onSalir} className="text-xs font-medium text-slate-500 hover:text-slate-800">
             Cobrar todo junto
           </button>
@@ -279,14 +294,15 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
       {pendientes.length > 0 && (
         <div className="rounded-xl border border-blue-200 bg-blue-50 p-3">
           <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-blue-800">
-            <ClipboardList size={14} />La moza dividió la cuenta · {pendientes.length === 1 ? 'falta 1 persona' : `faltan ${pendientes.length} personas`}
+            <ClipboardList size={14} />{division.length ? 'La moza dividió la cuenta' : 'La moza mandó a cobrar'} · {pendientes.length === 1 ? 'falta 1 persona' : `faltan ${pendientes.length} personas`}
           </p>
           <div className="space-y-1.5">
             {pendientes.map(propuesta => {
               const cargada = propuesta.id === propuestaId;
+              const suelta = sueltas.has(propuesta.id);
               return (
+                <div key={propuesta.id} className="space-y-1">
                 <button
-                  key={propuesta.id}
                   type="button"
                   aria-pressed={cargada}
                   onClick={() => cargarPropuesta(propuesta)}
@@ -299,8 +315,31 @@ export function DividirCuenta({ pedido, pagos, listasPrecios, cajaId, cajeroId, 
                   <span className="mt-0.5 block text-xs text-slate-500">
                     {propuesta.items.map(i => cantidadYProducto(i.cantidad, (pedido.items || []).find(it => it.id === i.item_id)?.producto?.nombre || 'Producto')).join(', ')}
                   </span>
+                  {suelta && <span className="mt-0.5 block text-xs text-blue-700">Se va antes: la mesa sigue abierta para los demás.</span>}
                   <span className={`mt-1 block text-xs font-semibold ${cargada ? 'text-blue-700' : 'text-slate-500'}`}>{cargada ? 'Cargada abajo: revisá y cobrá' : 'Tocá para cargarla'}</span>
                 </button>
+                {suelta && onDevolverEnvio && (devolviendo?.id === propuesta.id ? (
+                  <div className="rounded-lg border border-red-200 bg-white p-2 space-y-1.5">
+                    <input
+                      autoFocus
+                      aria-label={`Por qué devolvés a ${propuesta.persona}`}
+                      value={devolviendo.motivo}
+                      onChange={e => setDevolviendo({ ...devolviendo, motivo: e.target.value, error: '' })}
+                      placeholder="¿Qué tiene que corregir la moza?"
+                      className="w-full rounded-lg border border-slate-200 px-2 py-1.5 text-sm outline-none focus:border-red-300"
+                    />
+                    {devolviendo.error && <p role="alert" className="text-xs text-red-600">{devolviendo.error}</p>}
+                    <div className="flex gap-2">
+                      <button type="button" onClick={confirmarDevolucion} className="flex-1 rounded-lg bg-red-600 px-2 py-1.5 text-xs font-semibold text-white">Devolver a la moza</button>
+                      <button type="button" onClick={() => setDevolviendo(null)} className="px-2 text-xs text-slate-500">Cancelar</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button type="button" onClick={() => setDevolviendo({ id: propuesta.id, motivo: '', error: '' })} className="flex items-center gap-1 px-1 text-xs font-medium text-red-600 hover:underline">
+                    <Undo2 size={12} />Devolver {propuesta.persona} a la moza
+                  </button>
+                ))}
+                </div>
               );
             })}
           </div>

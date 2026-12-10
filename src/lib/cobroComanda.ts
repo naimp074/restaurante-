@@ -148,12 +148,26 @@ const describir = (item: PedidoItem) => `${item.cantidad}x ${item.producto?.nomb
  * Cuenta dividida: si alguien ya pagó unidades de este producto, no se puede corregir, anular ni cambiar el precio
  * (la cuenta dejaría de cerrar). Primero hay que anular ese pago en caja.
  */
+/** Nombres de las personas que la moza mandó sueltas a caja y todavía no pagaron. */
+export const personasEnCaja = (pedido: Pedido) => {
+  if (cerrada(pedido)) return [];
+  const cobradas = new Set((pedido.pagos_parciales || []).map(p => p.propuesta_id).filter(Boolean));
+  return (pedido.envios_caja || []).filter(e => e.estado === 'en_caja' && !cobradas.has(e.id)).map(e => e.persona);
+};
+
 export const bloqueoItemPagado = (pedido: Pedido, itemId: string): string | null => {
   const pagadas = (pedido.pagos_parciales || []).reduce(
     (suma, parcial) => suma + parcial.items.filter(i => i.item_id === itemId).reduce((s, i) => s + i.cantidad, 0),
     0,
   );
-  return pagadas > 0 ? 'Ese producto ya lo pagó alguien de la mesa. Para cambiarlo, caja tiene que anular ese pago.' : null;
+  if (pagadas > 0) return 'Ese producto ya lo pagó alguien de la mesa. Para cambiarlo, caja tiene que anular ese pago.';
+  // Reservado para una persona que la moza mandó sola a caja y todavía no pagó.
+  const cobradas = new Set((pedido.pagos_parciales || []).map(p => p.propuesta_id).filter(Boolean));
+  const enCaja = (pedido.envios_caja || []).find(envio =>
+    envio.estado === 'en_caja' && !cobradas.has(envio.id) && envio.items.some(i => i.item_id === itemId && i.cantidad > 0));
+  return enCaja
+    ? `Ese producto está en caja para cobrarle a ${enCaja.persona}. Para cambiarlo, cancelá ese envío o esperá que caja lo devuelva.`
+    : null;
 };
 
 export const bloqueoEdicion = (pedido: Pedido): string | null => {
@@ -192,6 +206,10 @@ export const nuevaSolicitud = (
 ): Pedido => {
   if (cerrada(pedido)) throw new Error('La comanda ya está cerrada.');
   if (cobroEnCurso(pedido)) throw new Error('Esta comanda ya tiene un pedido de cobro en caja.');
+  const enCaja = personasEnCaja(pedido);
+  if (enCaja.length) {
+    throw new Error(`${enCaja.join(', ')} ${enCaja.length === 1 ? 'está' : 'están'} en caja. Mandá a los que faltan de a uno ("Cada uno lo suyo"), o esperá que caja ${enCaja.length === 1 ? 'la cobre' : 'los cobre'}.`);
+  }
   if (!vivos(pedido).length) throw new Error('La comanda no tiene productos para cobrar.');
   if (itemsSinEnviar(pedido).length) throw new Error('Hay productos sin enviar a cocina. Enviálos o sacalos antes de pedir el cobro.');
   if (!mediosSolicitud.some(medio => medio.id === metodo)) throw new Error('Elegí cómo va a pagar.');
